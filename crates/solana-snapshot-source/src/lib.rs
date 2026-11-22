@@ -306,6 +306,13 @@ impl SourceTrait for SolanaSnapshotSource {
     async fn connect(&self, ctx: SourceContext) -> Result<SourceExitStatus, ShipsternError> {
         let SourceContext { filters, tx, .. } = ctx;
 
+        let channel_size = self.config.channel_size;
+        if channel_size == 0 {
+            tracing::error!("Snapshot source channel size must be at least 1");
+
+            return Err(ShipsternError::ConfigError);
+        }
+
         let account_matchers = AccountMatchers::new(&filters);
 
         // Loading the bank takes minutes and would hold a runtime worker.
@@ -342,7 +349,6 @@ impl SourceTrait for SolanaSnapshotSource {
             return Ok(SourceExitStatus::ReceiverDropped);
         }
 
-        let channel_size = self.config.channel_size;
         let (sync_tx, mut sync_rx) = mpsc::channel::<Event>(channel_size);
 
         let tx_sender = tx.clone();
