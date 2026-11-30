@@ -515,6 +515,34 @@ mod tests {
         assert!(h.accounts.source_accounts.is_empty());
     }
 
+    /// The processor reads the mint first, then the authority.
+    #[tokio::test]
+    async fn disable_harvest_to_mint_reads_the_mint() {
+        use crate::extensions::confidential_transfer_fee_instruction::Instruction as Ix;
+
+        let ix = spl_token_2022::extension::confidential_transfer_fee::instruction::disable_harvest_to_mint(
+            &spl_token_2022::ID,
+            &key(1),
+            &key(2),
+            &[],
+        )
+        .unwrap();
+
+        let parsed = InstructionParser.parse(&update_from(&ix)).await.unwrap();
+
+        let Some(crate::instruction::Instruction::ConfidentialTransferFee(fee)) =
+            parsed.instruction
+        else {
+            panic!("expected ConfidentialTransferFee");
+        };
+        let Some(Ix::DisableHarvestToMint(d)) = fee.instruction.and_then(|i| i.instruction) else {
+            panic!("expected DisableHarvestToMint");
+        };
+
+        assert_eq!(d.accounts.mint, pk(1));
+        assert_eq!(d.accounts.confidential_transfer_fee_authority, pk(2));
+    }
+
     #[tokio::test]
     async fn test_mint_to_checked_ix_parsing() {
         let parser = InstructionParser;
@@ -543,6 +571,28 @@ mod tests {
 
         assert_eq!(args.decimals, 9);
         assert_eq!(args.amount, 100.mul(10u64.pow(args.decimals)));
+    }
+
+    #[tokio::test]
+    async fn harvest_withheld_tokens_lists_every_source_account() {
+        use crate::extensions::transfer_fee_instruction::Instruction as Ix;
+
+        let ix =
+            spl_token_2022::extension::transfer_fee::instruction::harvest_withheld_tokens_to_mint(
+                &spl_token_2022::ID,
+                &key(1),
+                &[&key(2), &key(3), &key(4)],
+            )
+            .unwrap();
+
+        let parsed = InstructionParser.parse(&update_from(&ix)).await.unwrap();
+
+        let Ix::HarvestWithheldTokensToMint(h) = transfer_fee_ix(parsed) else {
+            panic!("expected HarvestWithheldTokensToMint");
+        };
+
+        assert_eq!(h.accounts.mint, pk(1));
+        assert_eq!(h.accounts.source_accounts, vec![pk(2), pk(3), pk(4)]);
     }
 
     /// Every parser gets every instruction, so an SPL Token transfer must come back Filtered.
