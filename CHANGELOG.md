@@ -65,6 +65,7 @@ and adheres to [Semantic Versioning](https://semver.org/).
 - `shipstern-kafka-sink`: the sinks run the blocking librdkafka transaction calls (`init`, `begin`, `commit` and `abort`; `init`, `commit` and `abort` block up to `transaction_timeout_ms`, and `begin` is moved too) on the blocking thread pool. Before, each one held a Tokio worker for its whole timeout, which stalled other tasks on that worker during a slow commit ([#427](https://github.com/solana-rpc/shipstern/pull/427) by @Estereg).
 - `shipstern-yellowstone-grpc-source`: a confirmed or finalized stream resumes on `DataLoss`, which the server can send to a client that lags ([#408](https://github.com/solana-rpc/shipstern/pull/408) by @Estereg).
 - `shipstern-yellowstone-grpc-source`: a stream in every mode stops when the runtime has stopped, also during a connect, a reconnect wait or a quiet stream. Before, it noticed only at its next send and kept the connection open ([#409](https://github.com/solana-rpc/shipstern/pull/409) by @Estereg).
+- `shipstern-proc-macro`: an account, argument, data enum or program named after a Rust keyword, such as `type` or `match`, no longer generates a syntax error. The Rust field is a raw identifier and the protobuf field keeps the name. `self`, `super` and `crate` get a trailing `_` in both, since they cannot be raw identifiers ([#418](https://github.com/solana-rpc/shipstern/pull/418) by @Estereg).
 
 ## [0.13.0] - 2026-11-12
 
