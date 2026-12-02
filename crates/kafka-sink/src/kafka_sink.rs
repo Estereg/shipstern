@@ -10,14 +10,20 @@ use std::{future::Future, sync::Arc, time::Duration};
 use rdkafka::{
     error::KafkaError,
     message::OwnedHeaders,
-    producer::{FutureProducer, FutureRecord, Producer},
+    producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer},
+    types::RDKafkaErrorCode,
 };
 #[cfg(feature = "experimental-account-parser")]
 use shipstern_block_coordinator::AccountSlot;
 use shipstern_block_coordinator::{AccountCommitAt, InstructionSlot};
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, Instant},
+};
 
 type SinkError = Box<dyn std::error::Error + Send + Sync>;
+
+const QUEUE_FULL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 enum TransactionCommitError {
@@ -47,21 +53,34 @@ fn transaction_error_context(err: &KafkaError) -> String {
     }
 }
 
-async fn run_transactional_op<F>(
-    producer: &FutureProducer,
+type TransactionalOp = fn(&FutureProducer, Duration) -> Result<(), KafkaError>;
+
+/// Runs a librdkafka transaction call off the async workers, since it blocks for up to
+/// its timeout.
+async fn run_blocking(
+    producer: &Arc<FutureProducer>,
+    timeout: Duration,
+    op: TransactionalOp,
+) -> Result<(), KafkaError> {
+    let producer = Arc::clone(producer);
+
+    tokio::task::spawn_blocking(move || op(&producer, timeout))
+        .await
+        .unwrap_or(Err(KafkaError::Canceled))
+}
+
+async fn run_transactional_op(
+    producer: &Arc<FutureProducer>,
     timeout: Duration,
     backoff: Duration,
     max_attempts: u32,
     context: &'static str,
-    mut op: F,
-) -> Result<(), SinkError>
-where
-    F: FnMut(&FutureProducer, Duration) -> Result<(), KafkaError>,
-{
+    op: TransactionalOp,
+) -> Result<(), SinkError> {
     let max_attempts = max_attempts.max(1);
 
     for attempt in 1..=max_attempts {
-        match op(producer, timeout) {
+        match run_blocking(producer, timeout, op).await {
             Ok(()) => return Ok(()),
             Err(KafkaError::Transaction(txn)) if txn.is_retriable() && attempt < max_attempts => {
                 tracing::warn!(
@@ -85,21 +104,25 @@ where
     unreachable!("max_attempts >= 1")
 }
 
-async fn commit_transactional_op<F>(
-    producer: &FutureProducer,
+/// Commits the open transaction, resuming the commit for as long as the error is retriable.
+///
+/// A retriable commit error means the commit is still running in the background. Giving up
+/// then would leave the producer mid-commit, and replaying the slot could either fail on
+/// `begin_transaction` or write the slot twice once the first commit lands. The commit
+/// ends in success, an abortable error, or a fatal one.
+async fn commit_transactional_op(
+    producer: &Arc<FutureProducer>,
     timeout: Duration,
     backoff: Duration,
-    max_attempts: u32,
     context: &'static str,
-    mut op: F,
-) -> Result<(), TransactionCommitError>
-where
-    F: FnMut(&FutureProducer, Duration) -> Result<(), KafkaError>,
-{
-    let max_attempts = max_attempts.max(1);
+    op: TransactionalOp,
+) -> Result<(), TransactionCommitError> {
+    let mut attempt = 0_u32;
 
-    for attempt in 1..=max_attempts {
-        match op(producer, timeout) {
+    loop {
+        attempt = attempt.saturating_add(1);
+
+        match run_blocking(producer, timeout, op).await {
             Ok(()) => return Ok(()),
             Err(KafkaError::Transaction(txn)) if txn.txn_requires_abort() => {
                 let err = KafkaError::Transaction(txn);
@@ -109,15 +132,11 @@ where
                     transaction_error_context(&err),
                 )));
             },
-            Err(KafkaError::Transaction(txn)) if txn.is_retriable() && attempt < max_attempts => {
+            Err(KafkaError::Transaction(txn)) if txn.is_retriable() => {
                 tracing::warn!(
                     attempt,
-                    max_attempts,
                     code = ?txn.code(),
-                    retriable = txn.is_retriable(),
-                    abort_required = txn.txn_requires_abort(),
-                    fatal = txn.is_fatal(),
-                    "Kafka transactional commit failed, retrying"
+                    "Kafka transactional commit still in flight, resuming"
                 );
 
                 sleep(backoff).await;
@@ -130,8 +149,6 @@ where
             },
         }
     }
-
-    unreachable!("max_attempts >= 1")
 }
 
 async fn with_retry<F, Fut, R>(
@@ -184,31 +201,75 @@ fn to_kafka_headers(headers: &[RecordHeader]) -> OwnedHeaders {
     })
 }
 
+/// Enqueues a record, waiting up to `queue_timeout` for room in the producer queue.
+///
+/// Waits here instead of in `FutureProducer::send`, whose per-call retry lets a later
+/// record take a freed queue slot before an earlier one and reorder a partition.
+async fn enqueue_waiting_for_queue_space<'a>(
+    producer: &FutureProducer,
+    mut record: FutureRecord<'a, String, Vec<u8>>,
+    queue_timeout: Duration,
+) -> Result<DeliveryFuture, KafkaError> {
+    let deadline = Instant::now() + queue_timeout;
+
+    loop {
+        match producer.send_result(record) {
+            Ok(delivery) => return Ok(delivery),
+            Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), returned))
+                if Instant::now() < deadline =>
+            {
+                record = returned;
+
+                sleep(QUEUE_FULL_POLL_INTERVAL).await;
+            },
+            Err((err, _)) => return Err(err),
+        }
+    }
+}
+
+/// Publishes `records` and waits for every delivery ack.
+///
+/// Records are enqueued one at a time in order, so each partition sees them in order.
+/// Only the delivery acks are awaited concurrently. `enable.idempotence=true` keeps that
+/// order across librdkafka retries.
 async fn batch_publish_records(
     producer: &FutureProducer,
     slot: u64,
     records: &[PreparedRecord],
-    timeout: Duration,
+    queue_timeout: Duration,
     error_prefix: &'static str,
 ) -> Result<(), SinkError> {
-    let futures: Vec<_> = records
-        .iter()
-        .map(|record| {
-            let headers = to_kafka_headers(&record.headers);
+    let mut deliveries = Vec::with_capacity(records.len());
 
-            producer.send(
-                FutureRecord::to(&record.topic)
-                    .payload(&record.payload)
-                    .key(&record.key)
-                    .headers(headers),
-                timeout,
-            )
-        })
-        .collect();
+    for record in records {
+        let kafka_record = FutureRecord::to(&record.topic)
+            .payload(&record.payload)
+            .key(&record.key)
+            .headers(to_kafka_headers(&record.headers));
 
-    let results = futures::future::join_all(futures).await;
+        let delivery = enqueue_waiting_for_queue_space(producer, kafka_record, queue_timeout)
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    ?e,
+                    slot,
+                    topic = %record.topic,
+                    error_prefix,
+                    "Kafka enqueue failed"
+                );
+
+                kafka_send_error(error_prefix, slot, e)
+            })?;
+
+        deliveries.push(delivery);
+    }
+
+    let results = futures::future::join_all(deliveries).await;
+
     for (i, result) in results.into_iter().enumerate() {
-        result.map_err(|(e, _)| {
+        let delivery_result = result.map_err(|e| kafka_send_error(error_prefix, slot, e))?;
+
+        delivery_result.map_err(|(e, _)| {
             tracing::error!(
                 ?e,
                 slot,
@@ -375,6 +436,7 @@ struct SlotWriteExecutor {
     write_retry_policy: RetrySettings,
     transaction_retry_policy: RetrySettings,
     transactions_initialized: bool,
+    queue_timeout: Duration,
 }
 
 impl SlotWriteExecutor {
@@ -395,6 +457,9 @@ impl SlotWriteExecutor {
                 config,
             ),
             transactions_initialized: transactions_initialized && config.transactional_id.is_some(),
+            // A queued record fails after `message.timeout.ms` anyway, so waiting longer
+            // for queue space gains nothing.
+            queue_timeout: Duration::from_millis(config.message_timeout_ms.into()),
         }
     }
 
@@ -426,7 +491,7 @@ impl SlotWriteExecutor {
         );
 
         run_transactional_op(
-            self.producer(),
+            &self.producer,
             *timeout,
             self.transaction_retry_policy.backoff,
             self.transaction_retry_policy.max_attempts,
@@ -450,7 +515,7 @@ impl SlotWriteExecutor {
             self.producer(),
             plan.slot,
             plan.records,
-            Duration::ZERO,
+            self.queue_timeout,
             plan.record_error_prefix,
         )
         .await?;
@@ -466,7 +531,7 @@ impl SlotWriteExecutor {
         // state, and the slot-level retry replays the whole write after an abort, so
         // visibility stays atomic per slot.
         run_transactional_op(
-            self.producer(),
+            &self.producer,
             timeout,
             self.transaction_retry_policy.backoff,
             self.transaction_retry_policy.max_attempts,
@@ -491,10 +556,9 @@ impl SlotWriteExecutor {
         }
 
         match commit_transactional_op(
-            self.producer(),
+            &self.producer,
             timeout,
             self.transaction_retry_policy.backoff,
-            self.transaction_retry_policy.max_attempts,
             "Failed to commit Kafka transaction",
             |producer, timeout| producer.commit_transaction(timeout),
         )
@@ -522,7 +586,7 @@ impl SlotWriteExecutor {
         timeout: Duration,
     ) -> Result<(), SinkError> {
         run_transactional_op(
-            self.producer(),
+            &self.producer,
             timeout,
             self.transaction_retry_policy.backoff,
             self.transaction_retry_policy.max_attempts,
@@ -737,6 +801,9 @@ impl AccountSlotSink {
 
 #[cfg(feature = "experimental-account-parser")]
 /// Produces account records immediately and advances a monotonic watermark by slot.
+///
+/// A watermark for a slot is emitted only once a later slot has started, so it always
+/// means that slot was fully written.
 pub struct AccountPassthroughSink {
     producer: Arc<FutureProducer>,
     account_slots_topic: String,
@@ -807,11 +874,13 @@ impl AccountPassthroughSink {
             }
         }
 
-        if let Some(slot) = current_slot {
-            self.emit_watermark_with_retry(slot).await?;
-        }
-
-        tracing::warn!("AccountPassthroughSink channel closed, shutting down");
+        // The channel closes on shutdown or an upstream error, so `current_slot` may be
+        // partial. A watermark for it would make a resume skip the rest of that slot.
+        tracing::warn!(
+            ?current_slot,
+            "AccountPassthroughSink channel closed, shutting down without a watermark for the \
+             in-progress slot"
+        );
         Ok(())
     }
 
@@ -951,12 +1020,261 @@ impl From<AccountCommitAt> for CommitScope {
 
 #[cfg(test)]
 mod tests {
+    use rdkafka::{
+        consumer::{BaseConsumer, Consumer},
+        mocking::MockCluster,
+        producer::DefaultProducerContext,
+        ClientConfig, Message,
+    };
     #[cfg(feature = "experimental-account-parser")]
     use shipstern_block_coordinator::AccountSlot;
     use shipstern_block_coordinator::InstructionSlot;
 
     use super::*;
-    use crate::events::{AccountSlotCommitEvent, MarkerType};
+    use crate::{
+        create_producer,
+        events::{AccountSlotCommitEvent, MarkerType},
+    };
+
+    fn ordered_records(topic: &str, count: usize) -> Vec<PreparedRecord> {
+        (0..count)
+            .map(|i| PreparedRecord {
+                key: format!("{i:04}"),
+                ..record(topic, RecordKind::Instruction, true)
+            })
+            .collect()
+    }
+
+    fn write_plan(slot: u64, records: &[PreparedRecord]) -> SlotWritePlan<'_> {
+        SlotWritePlan {
+            slot,
+            records,
+            record_error_prefix: "Kafka write failed",
+            checkpoint: SlotCheckpointRecord {
+                topic: "slots",
+                payload: format!("{{\"slot\":{slot}}}"),
+                error_prefix: "Failed to publish slot checkpoint",
+                log: SlotCheckpointLog::Transaction(TransactionCheckpointLog {
+                    decoded_instruction_count: 0,
+                    decode_filtered_instruction_count: 0,
+                    decode_error_instruction_count: 0,
+                    fallback_instruction_count: 0,
+                    transaction_status_failed_count: 0,
+                    transaction_status_succeeded_count: 0,
+                }),
+            },
+        }
+    }
+
+    fn consume_keys(brokers: &str, topic: &str, count: usize) -> Vec<String> {
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            .set("group.id", "kafka-sink-test")
+            .set("auto.offset.reset", "earliest")
+            .set("enable.auto.commit", "false")
+            .create()
+            .expect("create test consumer");
+
+        consumer.subscribe(&[topic]).expect("subscribe");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut keys = Vec::new();
+
+        while keys.len() < count && std::time::Instant::now() < deadline {
+            if let Some(Ok(message)) = consumer.poll(Duration::from_millis(100)) {
+                keys.push(String::from_utf8(message.key().expect("key").to_vec()).expect("utf8"));
+            }
+        }
+
+        keys
+    }
+
+    #[tokio::test]
+    async fn slot_larger_than_producer_queue_waits_for_space_and_keeps_order() {
+        let cluster = MockCluster::<DefaultProducerContext>::new(1).expect("mock cluster");
+        cluster.create_topic("ordered", 1, 1).expect("create topic");
+
+        let config = KafkaSinkConfig {
+            brokers: cluster.bootstrap_servers(),
+            queue_buffering_max_messages: 5,
+            ..Default::default()
+        };
+
+        let executor =
+            SlotWriteExecutor::from_kafka_config(&config, Arc::new(create_producer(&config)));
+        let records = ordered_records("ordered", 30);
+
+        executor
+            .execute(&write_plan(1, &records))
+            .await
+            .expect("a slot bigger than the producer queue must wait for space");
+
+        let expected: Vec<_> = records.iter().map(|r| r.key.clone()).collect();
+
+        assert_eq!(consume_keys(&config.brokers, "ordered", 30), expected);
+    }
+
+    #[tokio::test]
+    async fn commit_that_times_out_is_resumed_instead_of_abandoned() {
+        let cluster = MockCluster::<DefaultProducerContext>::new(1).expect("mock cluster");
+        cluster
+            .create_topic("committed", 1, 1)
+            .expect("create topic");
+
+        let config = KafkaSinkConfig {
+            brokers: cluster.bootstrap_servers(),
+            transactional_id: Some("commit-timeout-test".to_string()),
+            ..Default::default()
+        };
+
+        let producer = Arc::new(create_producer(&config));
+        let records = ordered_records("committed", 3);
+
+        producer
+            .init_transactions(Duration::from_secs(10))
+            .expect("init transactions");
+        producer.begin_transaction().expect("begin transaction");
+
+        batch_publish_records(&producer, 1, &records, Duration::from_secs(10), "test")
+            .await
+            .expect("publish records");
+
+        cluster
+            .broker_round_trip_time(1, Duration::from_millis(1_500))
+            .expect("slow broker");
+
+        commit_transactional_op(
+            &producer,
+            Duration::from_millis(300),
+            Duration::from_millis(10),
+            "commit",
+            |producer, timeout| producer.commit_transaction(timeout),
+        )
+        .await
+        .expect("a commit that is still in flight must be resumed, not abandoned");
+
+        cluster
+            .broker_round_trip_time(1, Duration::ZERO)
+            .expect("fast broker");
+
+        let expected: Vec<_> = records.iter().map(|r| r.key.clone()).collect();
+
+        assert_eq!(consume_keys(&config.brokers, "committed", 3), expected);
+    }
+
+    #[tokio::test]
+    async fn blocking_commit_does_not_stall_other_tasks_on_the_runtime() {
+        let cluster = MockCluster::<DefaultProducerContext>::new(1).expect("mock cluster");
+        cluster.create_topic("busy", 1, 1).expect("create topic");
+
+        let config = KafkaSinkConfig {
+            brokers: cluster.bootstrap_servers(),
+            transactional_id: Some("blocking-commit-test".to_string()),
+            ..Default::default()
+        };
+
+        let producer = Arc::new(create_producer(&config));
+
+        producer
+            .init_transactions(Duration::from_secs(10))
+            .expect("init transactions");
+        producer.begin_transaction().expect("begin transaction");
+
+        batch_publish_records(
+            &producer,
+            1,
+            &ordered_records("busy", 1),
+            Duration::from_secs(10),
+            "test",
+        )
+        .await
+        .expect("publish records");
+
+        cluster
+            .broker_round_trip_time(1, Duration::from_millis(1_000))
+            .expect("slow broker");
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker = tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+
+            async move {
+                loop {
+                    sleep(Duration::from_millis(20)).await;
+
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+
+        // Let the ticker start before the commit blocks.
+        sleep(Duration::from_millis(50)).await;
+        ticks.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        commit_transactional_op(
+            &producer,
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+            "commit",
+            |producer, timeout| producer.commit_transaction(timeout),
+        )
+        .await
+        .expect("commit");
+
+        ticker.abort();
+
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::Relaxed) >= 10,
+            "the runtime made no progress while the commit blocked"
+        );
+    }
+
+    #[cfg(feature = "experimental-account-parser")]
+    #[tokio::test]
+    async fn passthrough_close_does_not_mark_the_in_progress_slot_complete() {
+        let cluster = MockCluster::<DefaultProducerContext>::new(1).expect("mock cluster");
+
+        let config = KafkaSinkConfig {
+            brokers: cluster.bootstrap_servers(),
+            ..Default::default()
+        };
+
+        cluster
+            .create_topic(&config.account_slots_topic, 1, 1)
+            .expect("create topic");
+
+        let sink = AccountPassthroughSink::new(
+            Arc::new(create_producer(&config)),
+            config.account_slots_topic.clone(),
+            1,
+            0,
+        );
+
+        let (tx, rx) = mpsc::channel(8);
+
+        for slot in [10, 10, 11] {
+            tx.send(AccountMsg::Record {
+                slot,
+                record: None,
+                had_error: false,
+            })
+            .await
+            .expect("send");
+        }
+
+        drop(tx);
+
+        sink.run(rx).await.expect("sink run");
+
+        let last = crate::read_last_committed_account_block(&config)
+            .expect("read watermark")
+            .expect("a watermark");
+
+        assert_eq!(
+            last.slot, 10,
+            "slot 11 was still in progress when the channel closed"
+        );
+    }
 
     fn record(topic: &str, kind: RecordKind, is_decoded: bool) -> PreparedRecord {
         PreparedRecord {
