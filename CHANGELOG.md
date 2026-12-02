@@ -67,6 +67,7 @@ and adheres to [Semantic Versioning](https://semver.org/).
 - `shipstern-yellowstone-grpc-source`: a stream in every mode stops when the runtime has stopped, also during a connect, a reconnect wait or a quiet stream. Before, it noticed only at its next send and kept the connection open ([#409](https://github.com/solana-rpc/shipstern/pull/409) by @Estereg).
 - `shipstern-proc-macro`: an account, argument, data enum or program named after a Rust keyword, such as `type` or `match`, no longer generates a syntax error. The Rust field is a raw identifier and the protobuf field keeps the name. `self`, `super` and `crate` get a trailing `_` in both, since they cannot be raw identifiers ([#418](https://github.com/solana-rpc/shipstern/pull/418) by @Estereg).
 - `shipstern-core`: inner instructions with a stack height that jumps by more than one, or drops to 0 or 1, no longer panic in debug builds or corrupt the instruction path in release builds. A jump descends one level and a drop never goes above the first CPI level ([#420](https://github.com/solana-rpc/shipstern/pull/420) by @Estereg).
+- `shipstern-kafka-sink`: the startup checkpoint scan stops when its consumer reaches the end of the partition. Before, it waited out the 5 s deadline for every partition, because it waited for a message at the high watermark, which is the next offset to be written and, in transactional mode, the control marker the consumer never receives ([#424](https://github.com/solana-rpc/shipstern/pull/424) by @Estereg).
 
 ## [0.13.0] - 2026-11-12
 
