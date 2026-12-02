@@ -6351,6 +6351,7 @@ dependencies = [
  "solana-rpc-client-api",
  "solana-signature",
  "solana-transaction-status",
+ "tempfile",
  "yellowstone-grpc-proto",
 ]
 
@@ -6439,8 +6440,10 @@ name = "shipstern-solana-rpc-source"
 version = "0.13.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "clap",
  "serde",
+ "serde_json",
  "shipstern",
  "shipstern-core",
  "solana-account-decoder-client-types",
