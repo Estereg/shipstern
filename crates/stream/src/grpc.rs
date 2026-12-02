@@ -1,6 +1,6 @@
-use std::{collections::HashMap, future::Future, mem, pin::Pin, task::Poll};
+use std::{collections::HashMap, future::Future, pin::Pin, task::Poll};
 
-use futures_util::pin_mut;
+use futures_util::StreamExt;
 use shipstern::{stop, Handler, HandlerResult};
 use shipstern_core::Pubkey;
 use shipstern_proto::{
@@ -18,6 +18,7 @@ use tokio::{
     sync::broadcast,
     task::{JoinError, JoinHandle},
 };
+use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 
 use super::config::GrpcConfig;
 
@@ -27,6 +28,8 @@ pub enum Error {
     Transport(#[from] transport::Error),
     #[error("Server task panicked")]
     Panic(#[from] JoinError),
+    #[error("gRPC reflection service error")]
+    Reflection(#[from] tonic_reflection::server::Error),
 }
 
 #[derive(Debug)]
@@ -62,9 +65,7 @@ impl ProgramStreams for Service {
         static NO_RX: [Receiver; 0] = [];
         let rxs = self.0.get(&pubkey).map_or(NO_RX.as_slice(), AsRef::as_ref);
 
-        // TODO: make max_tries configurable?
-        let stream =
-            futures_util::stream::select_all(rxs.iter().map(|rx| ReceiverStream::new(rx, 8)));
+        let stream = futures_util::stream::select_all(rxs.iter().map(new_receiver_stream));
 
         Ok(Response::new(stream))
     }
@@ -84,100 +85,42 @@ impl ProgramStreams for Service {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        // A program listed twice must still send each update only once.
+        let mut seen = std::collections::HashSet::new();
         let rxs: Vec<_> = pubkeys
             .iter()
+            .filter(|key| seen.insert(*key))
             .filter_map(|key| self.0.get(key))
             .flatten()
             .collect();
 
-        // TODO: make max_tries configurable?
-        let stream =
-            futures_util::stream::select_all(rxs.iter().map(|rx| ReceiverStream::new(rx, 8)));
+        let stream = futures_util::stream::select_all(rxs.iter().map(|rx| new_receiver_stream(rx)));
 
         Ok(Response::new(stream))
     }
 }
 
-type BoxedRx = Box<Receiver>;
-type RecvResult = (BoxedRx, Result<Any, broadcast::error::RecvError>);
-enum RecvState {
-    Unpolled(BoxedRx),
-    Poison,
-    Polled(Pin<Box<dyn Future<Output = RecvResult> + Send>>),
+pub type ReceiverStream =
+    futures_util::stream::Map<BroadcastStream<Any>, fn(RecvItem) -> UpdateItem>;
+
+type RecvItem = Result<Any, BroadcastStreamRecvError>;
+type UpdateItem = Result<SubscribeUpdate, Status>;
+
+fn new_receiver_stream(rx: &Receiver) -> ReceiverStream {
+    BroadcastStream::new(rx.resubscribe()).map(into_update)
 }
 
-pin_project_lite::pin_project! {
-    pub struct ReceiverStream {
-        recv: RecvState,
-        tries: u8,
-        max_tries: u8,
-    }
-}
-
-impl ReceiverStream {
-    fn new(rx: &Receiver, max_tries: u8) -> Self {
-        Self {
-            recv: RecvState::Unpolled(rx.resubscribe().into()),
-            tries: max_tries,
-            max_tries,
-        }
-    }
-}
-
-impl futures_util::Stream for ReceiverStream {
-    type Item = Result<SubscribeUpdate, tonic::Status>;
-
-    fn poll_next(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let me = self.project();
-
-        loop {
-            match me.recv {
-                RecvState::Unpolled(_) => {
-                    let RecvState::Unpolled(mut rx) = mem::replace(me.recv, RecvState::Poison)
-                    else {
-                        unreachable!();
-                    };
-
-                    *me.recv = RecvState::Polled(Box::pin(async move {
-                        let res = rx.recv().await;
-                        (rx, res)
-                    }));
-                },
-                RecvState::Poison => panic!("RecvState was poisoned!"),
-                RecvState::Polled(_) => (),
-            }
-
-            let RecvState::Polled(fut) = me.recv else {
-                unreachable!()
-            };
-
-            pin_mut!(fut);
-            let (rx, res) = match fut.poll(cx) {
-                Poll::Pending => break Poll::Pending,
-                Poll::Ready(r) => r,
-            };
-
-            *me.recv = RecvState::Unpolled(rx);
-
-            break Poll::Ready(match res {
-                Ok(m) => {
-                    *me.tries = *me.max_tries;
-                    Some(Ok(SubscribeUpdate { parsed: Some(m) }))
-                },
-                Err(broadcast::error::RecvError::Closed) => None,
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    *me.tries = me
-                        .tries
-                        .checked_sub(1)
-                        .unwrap_or_else(|| panic!("gRPC channel lagged too many times!"));
-
-                    continue;
-                },
-            });
-        }
+// A lagged receiver has already dropped messages. Ending the response with an
+// error tells the client about the gap so it can resubscribe, instead of
+// silently continuing with missing data.
+fn into_update(item: RecvItem) -> UpdateItem {
+    match item {
+        Ok(parsed) => Ok(SubscribeUpdate {
+            parsed: Some(parsed),
+        }),
+        Err(BroadcastStreamRecvError::Lagged(skipped)) => Err(Status::data_loss(format!(
+            "client lagged behind and missed {skipped} updates"
+        ))),
     }
 }
 
@@ -198,7 +141,7 @@ impl Future for Server {
 }
 
 impl Server {
-    pub fn run(config: GrpcConfig, desc_sets: &[&[u8]], channels: Channels) -> Self {
+    pub fn run(config: GrpcConfig, desc_sets: &[&[u8]], channels: Channels) -> Result<Self, Error> {
         let GrpcConfig { address } = config;
 
         let mut reflection = tonic_reflection::server::Builder::configure()
@@ -208,10 +151,10 @@ impl Server {
             reflection = reflection.register_encoded_file_descriptor_set(desc);
         }
 
-        let reflection = reflection.build_v1alpha().unwrap();
+        let reflection = reflection.build_v1alpha()?;
 
         let (stop, rx) = stop::channel();
-        Self(
+        Ok(Self(
             stop,
             tokio::task::spawn(async move {
                 transport::Server::builder()
@@ -220,11 +163,88 @@ impl Server {
                     .serve_with_shutdown(address, rx.as_unit())
                     .await
             }),
-        )
+        ))
     }
 
     pub async fn stop(self) -> Result<(), Error> {
         self.0.maybe_send();
         flatten_error(self.1.await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
+    use shipstern_proto::prost_types::Any;
+
+    use super::*;
+
+    const PROGRAM: &str = "11111111111111111111111111111111";
+
+    fn msg(n: u8) -> Any {
+        Any {
+            type_url: "test".into(),
+            value: vec![n],
+        }
+    }
+
+    #[tokio::test]
+    async fn lagged_client_gets_data_loss_instead_of_panicking() {
+        let (tx, rx) = broadcast::channel(2);
+        let channels = Channels::from([(PROGRAM.parse().unwrap(), Box::from([rx]))]);
+
+        let mut stream = Service(channels)
+            .subscribe(Request::new(SubscribeRequest {
+                program: PROGRAM.into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        for n in 0..5 {
+            tx.send(msg(n)).unwrap();
+        }
+
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DataLoss);
+    }
+
+    #[tokio::test]
+    async fn bind_failure_is_reported_promptly() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = taken.local_addr().unwrap();
+
+        let server = Server::run(GrpcConfig { address }, &[], Channels::new()).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server should fail to bind quickly");
+        assert!(matches!(res, Err(Error::Transport(_))));
+    }
+
+    #[tokio::test]
+    async fn subscribe_many_sends_each_update_once_for_a_repeated_program() {
+        let (tx, rx) = broadcast::channel(4);
+        let channels = Channels::from([(PROGRAM.parse().unwrap(), Box::from([rx]))]);
+
+        let stream = Service(channels)
+            .subscribe_many(Request::new(SubscribeManyRequest {
+                programs: vec![PROGRAM.into(), PROGRAM.into()],
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        tx.send(Any {
+            type_url: "test".into(),
+            value: vec![1],
+        })
+        .unwrap();
+        drop(tx);
+
+        let updates: Vec<_> = stream.collect().await;
+        assert_eq!(updates.len(), 1);
     }
 }
