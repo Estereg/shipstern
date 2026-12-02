@@ -64,6 +64,7 @@ and adheres to [Semantic Versioning](https://semver.org/).
 - `shipstern-kafka-sink`: `AccountPassthroughSink` no longer emits a watermark for the slot in progress when its channel closes. The channel closes on shutdown or an upstream error, so that slot can be partial, and a resume from its watermark skipped the rest of it. The last slot is now written again after a restart ([#426](https://github.com/solana-rpc/shipstern/pull/426) by @Estereg).
 - `shipstern-kafka-sink`: the sinks run the blocking librdkafka transaction calls (`init`, `begin`, `commit` and `abort`; `init`, `commit` and `abort` block up to `transaction_timeout_ms`, and `begin` is moved too) on the blocking thread pool. Before, each one held a Tokio worker for its whole timeout, which stalled other tasks on that worker during a slow commit ([#427](https://github.com/solana-rpc/shipstern/pull/427) by @Estereg).
 - `shipstern-yellowstone-grpc-source`: a confirmed or finalized stream resumes on `DataLoss`, which the server can send to a client that lags ([#408](https://github.com/solana-rpc/shipstern/pull/408) by @Estereg).
+- `shipstern-yellowstone-grpc-source`: a stream in every mode stops when the runtime has stopped, also during a connect, a reconnect wait or a quiet stream. Before, it noticed only at its next send and kept the connection open ([#409](https://github.com/solana-rpc/shipstern/pull/409) by @Estereg).
 
 ## [0.13.0] - 2026-11-12
 
