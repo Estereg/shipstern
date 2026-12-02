@@ -109,8 +109,18 @@ Nothing local is at risk of being lost. Branches left in place (local-only, harm
 
 - Deleted 151 mirror branches from the fork (verified identical to upstream first).
 - Comment on #348 with a fix design: https://github.com/solana-rpc/shipstern/issues/348#issuecomment-7341187616
+- Opened #496: `YellowstoneGrpcConfig` / `FumaroleConfig` derived `Debug` and printed the `x_token`; the gRPC `x_token` arg showed the env value in `--help`. Redacted like `PreconfConfig`; new tests fail on main and pass with the fix.
 - Opened #495: README custom-resolver example did not compile (missing `path` parameter; E0050/E0061). Old and new snippet compiled against `ambiguous_collision_group` to confirm.
 - Earlier today: fix for #392 (comment), test offer on #494, review replies on #490.
+
+### Code audit (security, concurrency, errors, memory, performance)
+
+Clean, beyond open PRs: runtime buffer/semaphore and stop ordering, filter-update locking, kafka delivery/commit ordering, block-coordinator memory bounds (`max_pending_banks`, retention windows), yellowstone retry/idle logic, jetstreamer buffer drain, core prefilter arithmetic and key lookup, hand-written parser account indexing, proc-macro generated bounds checks.
+
+Low-severity findings not fixed (design or user-triggered only):
+- `kafka-sink` exposes blocking helpers (`ensure_schemas_registered` uses `reqwest::blocking`, `initialize_transactional_producer` sleeps) as public API with no warning; calling them inside a tokio runtime panics or blocks. Nothing in the repo calls them that way.
+- `crates/stream` binds `[::]:3030` by default with no TLS, auth or connection cap.
+- `yellowstone-grpc-source` default `max_decoding_message_size` is `usize::MAX` (trusted server).
 
 ## 8. Pending / risks
 
