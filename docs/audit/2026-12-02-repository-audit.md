@@ -31,6 +31,7 @@ No separate sync repository exists; the fork is the sync repo.
 - **Closed, ours (5):** #396 (dup of #394, pin kept by maintainer), #413 (wrong; loader requires 2 accounts), #419 / #454 (closed to keep the queue short, no behaviour impact), #442 (maintainer: reconnect not needed for now). All closures still valid.
 - **Closed, others (56):** 1 still needed — #368 / issue #348, see §6. All others superseded by merged work or rejected for reasons that still hold.
 - **Merged (260):** one revert (#163 by #166, intentional; re-landed in #170). No other merged change found lost on `main` (line-survival check over the last 120 merged PRs; low survival only for release bumps and later rewrites).
+- **Low-survival merged PRs traced (#242, #270, #285, #288):** #242/#270 losses are the vixen->shipstern rename and version bumps; #288's advisory ignores were dropped once the deps moved (advisories pass); #285's `effective_buffer_window_bytes` logic is intact (`jetstreamer-source/src/lib.rs:601-606`), only its unit test was removed on purpose by #341 ("trim redundant tests"), so the function has no direct test now.
 
 ### Fork (22 total, all closed)
 
