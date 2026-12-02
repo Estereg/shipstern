@@ -95,6 +95,7 @@ and adheres to [Semantic Versioning](https://semver.org/).
 - `shipstern-kafka-sink`: `create_producer`, `read_last_committed_transaction_block`, `read_last_committed_account_block` and `ensure_schemas_registered` now run `KafkaSinkConfig::validate_credentials` and reject a SASL or Schema Registry username without its password, or a password without its username. Before, nothing outside tests called the check, so the Kafka client was built without SASL and the Schema Registry request without Basic Auth, with no error. `create_producer` panics with the validation message, as it already does when the client cannot be created ([#476](https://github.com/solana-rpc/shipstern/pull/476) by @Estereg).
 - `shipstern-proc-macro`: a defined-type enum with no variants stops the build with a message that names the enum. Before, the macro panicked on an index with the `proto` feature, and without it generated a `match` with no arms that failed with E0004 ([#477](https://github.com/solana-rpc/shipstern/pull/477) by @Estereg).
 - `shipstern-jetstream-source`: a block with entries lists each entry once when the firehose streams a slot again after an error. The buffer kept the first pass, so some entries appeared twice ([#484](https://github.com/solana-rpc/shipstern/pull/484) by @Estereg).
+- `shipstern`: a `sources-channel-size` of 0 no longer panics when the runtime starts. The value is clamped to `1..=Semaphore::MAX_PERMITS`, as `jobs` is ([#485](https://github.com/solana-rpc/shipstern/pull/485) by @Estereg).
 
 ## [0.13.0] - 2026-11-12
 
