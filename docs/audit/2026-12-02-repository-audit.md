@@ -86,6 +86,13 @@ Nothing local is at risk of being lost. Branches left in place (local-only, harm
 - TODO/FIXME: 12 markers. One worth noting: `spl-token-extensions-parser/src/accounts.rs:156` — `NativeExtensionData` cannot represent `PermissionedBurn`; the type is unused inside the workspace, and account parsing keeps raw bytes, so no runtime impact.
 - #348: `render/instruction_parser.rs:469-509` binds an extra account into an omitted trailing fixed-address slot. A fix must accept known program substitutes (Tokenkeg ↔ Token-2022); proposal posted on the issue, PR offered.
 
+### Docs and tests
+
+- README "Official Sources" / parser tables cover every source and parser crate, but `shipstern-block-coordinator` (`CoordinatorSource`) is documented only in the CHANGELOG (no README row, no crate README). No open PR adds it. Left for the maintainer: it is an evolving component (#356 reconnect decision pending).
+- Repo-root links in `CONTRIBUTING.md` (`/README.md`, `/examples`, …) resolve on GitHub; no broken relative links in Markdown.
+- Crates without in-crate tests: `shipstern-bpf-loader-parser` (tested in `tests/bpf-loader-parser`), `shipstern-stream` (tests added by our open #401 / #416 / #478), `shipstern-parser` (only `error.rs`; nothing to test).
+- `crates/parser/fixtures/`: 4 of 6 fixtures (24 KB) are not referenced anywhere (left over from the removed parser crates). Cosmetic; not worth a review slot.
+
 ## 7. Actions taken (2026-12-02)
 
 - Deleted 151 mirror branches from the fork (verified identical to upstream first).
