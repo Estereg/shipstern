@@ -767,4 +767,29 @@ mod tests {
         assert!(parse_transfer([1, 2, 3], &[1, 2, 3, 4]).is_err());
         assert!(parse_transfer([0, 0, 0], &[1, 2, 3, 4, 5, 6]).is_err());
     }
+
+    #[test]
+    fn withdraw_and_transfer_with_a_wrong_data_length_are_rejected() {
+        let withdraw = encode(
+            ConfidentialTransferInstruction::Withdraw,
+            &WithdrawInstructionData::zeroed(),
+        );
+        let transfer = encode(
+            ConfidentialTransferInstruction::Transfer,
+            &TransferInstructionData::zeroed(),
+        );
+        let accounts = [1, 2, 3, 4, 5, 6, 7];
+
+        for data in [withdraw, transfer] {
+            assert!(ConfidentialTransferIx::try_parse(&update(data.clone(), &accounts)).is_ok());
+
+            let mut long = data.clone();
+            long.push(0);
+            let mut short = data;
+            short.pop();
+
+            assert!(ConfidentialTransferIx::try_parse(&update(long, &accounts)).is_err());
+            assert!(ConfidentialTransferIx::try_parse(&update(short, &accounts)).is_err());
+        }
+    }
 }
