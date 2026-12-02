@@ -124,6 +124,10 @@ Low-severity findings not fixed (design or user-triggered only):
 - `crates/stream` binds `[::]:3030` by default with no TLS, auth or connection cap.
 - `yellowstone-grpc-source` default `max_decoding_message_size` is `usize::MAX` (trusted server).
 
+### Update 12:13 UTC
+
+senzenn force-pushed #490 (`9c66eec1`) and #494 (`1a66a4a9`). #490 no longer carries #472's bpf-loader builder test, so #472 stays a standalone open PR (21 of our PRs are now replaced by #490–#494, not 22). The withdraw-split comment now uses the wording suggested in our #490 review. CI on #494 green.
+
 ## 8. Pending / risks
 
 - 85 open PRs wait on maintainer review; #490–#494 consolidate part of them. When they merge, update affected PRs from the `prep/*` branches and close the ones they replace.
