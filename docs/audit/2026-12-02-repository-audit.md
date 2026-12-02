@@ -93,10 +93,23 @@ Nothing local is at risk of being lost. Branches left in place (local-only, harm
 - Crates without in-crate tests: `shipstern-bpf-loader-parser` (tested in `tests/bpf-loader-parser`), `shipstern-stream` (tests added by our open #401 / #416 / #478), `shipstern-parser` (only `error.rs`; nothing to test).
 - `crates/parser/fixtures/`: 4 of 6 fixtures (24 KB) are not referenced anywhere (left over from the removed parser crates). Cosmetic; not worth a review slot.
 
+### Closed PRs re-checked (#319, #338, #201, #174, #219, #223)
+
+- #219, #223: superseded (`tests/proc-macro-events/tests/perpetuals.rs`; #224 replaced the converter types).
+- #201: rejected on design; `message_index` stays caller-supplied.
+- #174, #338: features not pursued.
+- #319: walkthrough not pursued; the README resolver bug it flagged was still present -> fixed in #495.
+
+### Test gaps (no open PR fills them)
+
+- #348 has no regression test (none possible until a fix is agreed).
+- Hand-written parsers lack malformed/truncated-input tests: `stake-pool-parser` accounts, `spl-token-extensions-parser` `account_parser::try_unpack`, `spl-token-parser` account/instruction parsers, `bpf-loader-parser` account/instruction parsers.
+
 ## 7. Actions taken (2026-12-02)
 
 - Deleted 151 mirror branches from the fork (verified identical to upstream first).
 - Comment on #348 with a fix design: https://github.com/solana-rpc/shipstern/issues/348#issuecomment-7341187616
+- Opened #495: README custom-resolver example did not compile (missing `path` parameter; E0050/E0061). Old and new snippet compiled against `ambiguous_collision_group` to confirm.
 - Earlier today: fix for #392 (comment), test offer on #494, review replies on #490.
 
 ## 8. Pending / risks
