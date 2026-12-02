@@ -14,6 +14,18 @@ pub fn build_schema_ir(idl: &RootNode, events: &[EventNode]) -> SchemaIr {
 
     reserve_direct_message_names(idl, events, &mut ir);
 
+    // A type may hold an account by name, so the list checks need the account layouts
+    // too. Defined types are registered after and win on a shared name.
+    for account in &idl.program.accounts {
+        ir.register_defined_type(
+            crate::utils::to_pascal_case(&account.name),
+            TypeNode::Struct(
+                crate::intermediate_representation::helpers::unwrap_nested_struct(&account.data)
+                    .clone(),
+            ),
+        );
+    }
+
     let linked = linked_event_payloads(idl, events);
 
     if linked.is_empty() {
@@ -237,9 +249,10 @@ fn collect_links(ty: &TypeNode, links: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use codama_nodes::{
-        DefinedTypeLinkNode, FixedSizeTypeNode, HiddenSuffixTypeNode, InstructionArgumentNode,
-        InstructionNode, MapTypeNode, NumberTypeNode, ProgramNode, SetTypeNode, SizePrefixTypeNode,
-        StructFieldTypeNode, StructTypeNode, U32, U64,
+        AccountNode, ArrayTypeNode, DefinedTypeLinkNode, DefinedTypeNode, FixedSizeTypeNode,
+        HiddenSuffixTypeNode, InstructionArgumentNode, InstructionNode, MapTypeNode,
+        NumberTypeNode, ProgramNode, SetTypeNode, SizePrefixTypeNode, StructFieldTypeNode,
+        StructTypeNode, U32, U64,
     };
 
     use super::*;
@@ -323,5 +336,33 @@ mod tests {
             .collect();
 
         assert_eq!(names, ["a", "b"]);
+    }
+
+    /// A list of an account reads the account's bytes, so it is not a list of
+    /// items that can read 0 bytes.
+    #[test]
+    fn a_list_of_an_account_builds() {
+        let mut program = ProgramNode::default();
+        program.accounts.push(AccountNode::new(
+            "vault",
+            StructTypeNode::new(vec![StructFieldTypeNode::new(
+                "amount",
+                NumberTypeNode::le(U64),
+            )]),
+        ));
+        program.defined_types.push(DefinedTypeNode::new(
+            "holder",
+            StructTypeNode::new(vec![StructFieldTypeNode::new(
+                "vaults",
+                ArrayTypeNode::prefixed(DefinedTypeLinkNode::new("vault"), NumberTypeNode::le(U32)),
+            )]),
+        ));
+
+        let ir = build_schema_ir(&RootNode::new(program), &[]);
+
+        assert_eq!(
+            ir.min_wire_size(&TypeNode::Link(DefinedTypeLinkNode::new("vault"))),
+            8
+        );
     }
 }
