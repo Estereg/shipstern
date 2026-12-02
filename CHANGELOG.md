@@ -74,6 +74,7 @@ and adheres to [Semantic Versioning](https://semver.org/).
 - `shipstern`: the `_successful` metrics no longer count an update a parser filtered out, so `shipstern_instructions_successful`, `shipstern_transactions_successful` and the other kinds count only updates a parser parsed and its handlers ran ([#428](https://github.com/solana-rpc/shipstern/pull/428) by @Estereg).
 - `shipstern-solana-snapshot-source`: a `channel_size` of 0 returns a config error instead of panicking ([#431](https://github.com/solana-rpc/shipstern/pull/431) by @Estereg).
 - `shipstern-jetstream-source`: a stopped runtime stops the replay and the source returns `ReceiverDropped`. The firehose retries a failed callback with no limit, so a closed channel kept it downloading and `connect` never returned ([#433](https://github.com/solana-rpc/shipstern/pull/433) by @Estereg).
+- `shipstern-proc-macro`: a `shortU16` struct field (plain, optional, repeated or fixed-array) is read as the 1 to 3 byte compact-u16 it is on the wire, not as a 2-byte `u16`. Before, every field after it decoded from the wrong offset ([#437](https://github.com/solana-rpc/shipstern/pull/437) by @Estereg).
 
 ## [0.13.0] - 2026-11-12
 
