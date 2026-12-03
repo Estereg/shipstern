@@ -1,5 +1,5 @@
 [source]
-archive-url = "https://api.old-faithful.net"
+archive-url = "https://files.old-faithful.net"
 threads = 4
 network = "mainnet"
 compact-index-base-url = "https://files.old-faithful.net"

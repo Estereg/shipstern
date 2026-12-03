@@ -15,7 +15,7 @@ use shipstern::{
 };
 use shipstern_core::Filters;
 use tokio::sync::{broadcast, mpsc, mpsc::Sender};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use yellowstone_grpc_proto::{
     geyser::{
         subscribe_update::UpdateOneof, SlotStatus, SubscribeUpdate, SubscribeUpdateBlock,
@@ -39,6 +39,8 @@ pub struct PossibleLeaderSkippedEvent {
 /// [`JetstreamSource::connect`](SourceTrait::connect) then validates that the process env still matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessEnvConfig {
+    /// Where the firehose downloads CAR files from (`JETSTREAMER_HTTP_BASE_URL`).
+    pub archive_url: String,
     pub network: String,
     pub compact_index_base_url: String,
     pub network_capacity_mb: String,
@@ -48,6 +50,7 @@ impl ProcessEnvConfig {
     /// Extract the expected env configuration from a [`JetstreamSourceConfig`].
     pub fn from_config(config: &JetstreamSourceConfig) -> Self {
         Self {
+            archive_url: config.archive_url.clone(),
             network: config.network.clone(),
             compact_index_base_url: config.compact_index_base_url.clone(),
             network_capacity_mb: config.network_capacity_mb.to_string(),
@@ -57,6 +60,7 @@ impl ProcessEnvConfig {
     /// Snapshot the *current* process environment.
     pub fn from_process() -> Self {
         Self {
+            archive_url: std::env::var("JETSTREAMER_HTTP_BASE_URL").unwrap_or_default(),
             network: std::env::var("JETSTREAMER_NETWORK").unwrap_or_default(),
             compact_index_base_url: std::env::var("JETSTREAMER_COMPACT_INDEX_BASE_URL")
                 .unwrap_or_default(),
@@ -74,6 +78,7 @@ impl ProcessEnvConfig {
     /// exist is undefined behaviour on most platforms.
     pub unsafe fn apply(&self) {
         unsafe {
+            std::env::set_var("JETSTREAMER_HTTP_BASE_URL", &self.archive_url);
             std::env::set_var("JETSTREAMER_NETWORK", &self.network);
             std::env::set_var(
                 "JETSTREAMER_COMPACT_INDEX_BASE_URL",
@@ -87,6 +92,12 @@ impl ProcessEnvConfig {
     pub fn validate_matches(&self, actual: &ProcessEnvConfig) -> Result<(), Error> {
         let mut mismatches = Vec::new();
 
+        if self.archive_url != actual.archive_url {
+            mismatches.push(format!(
+                "JETSTREAMER_HTTP_BASE_URL: expected {:?}, got {:?}",
+                self.archive_url, actual.archive_url
+            ));
+        }
         if self.network != actual.network {
             mismatches.push(format!(
                 "JETSTREAMER_NETWORK: expected {:?}, got {:?}",
@@ -147,12 +158,20 @@ pub unsafe fn init_process_env(config: &JetstreamSourceConfig) {
 /// block pipelines, `BlockMeta` only block-meta pipelines, and so on. A
 /// `block_meta` filter ID riding along on a `Block` update matches no pipeline
 /// and is dropped, so every bucket needs its own emission.
+/// A transaction filter ID with the status it asks for: `Some(false)` successful
+/// transactions only, `Some(true)` failed ones only, `None` both.
+#[derive(Debug)]
+struct TransactionMatch {
+    filter_id: String,
+    failed: Option<bool>,
+}
+
 #[derive(Debug, Default)]
 struct FilterMatches {
     block: Vec<String>,
     block_meta: Vec<String>,
     slot: Vec<String>,
-    transaction: Vec<String>,
+    transaction: Vec<TransactionMatch>,
     /// True iff any block filter requested `include_entries`. When false we
     /// skip the per-entry buffering work entirely.
     wants_entries: bool,
@@ -161,11 +180,14 @@ struct FilterMatches {
 struct ShipsternStreamHandler {
     tx: Sender<Result<SubscribeUpdate, yellowstone_grpc_proto::tonic::Status>>,
     skipped_slots_tx: Option<mpsc::Sender<PossibleLeaderSkippedEvent>>,
+    // The side channel is optional, so a dropped receiver disables it instead of
+    // failing the slot, which the firehose would retry with no limit.
+    skipped_slots_closed: AtomicBool,
     // Cache matching filters to avoid iteration per item
     block_matches: Vec<String>,
     block_meta_matches: Vec<String>,
     slot_matches: Vec<String>,
-    transaction_matches: Vec<String>,
+    transaction_matches: Vec<TransactionMatch>,
     wants_entries: bool,
     // Per-slot entries from `on_entry`, drained when the slot's block is emitted.
     // Upstream sends a slot's entries on one thread before its block, so the
@@ -205,6 +227,7 @@ impl ShipsternStreamHandler {
         Self {
             tx,
             skipped_slots_tx,
+            skipped_slots_closed: AtomicBool::new(false),
             block_matches,
             block_meta_matches,
             slot_matches,
@@ -220,15 +243,18 @@ impl ShipsternStreamHandler {
         let mut matches = FilterMatches::default();
 
         for (filter_id, prefilter) in &filters.parsers_filters {
-            // 1. Block matches. Only a `block` prefilter consumes `UpdateOneof::Block`.
-            if let Some(block_filter) = &prefilter.block
-                && (block_filter.include_transactions
-                    || block_filter.include_accounts
-                    || block_filter.include_entries)
-            {
+            // 1. Block matches. Only a `block` prefilter consumes `UpdateOneof::Block`,
+            // and gRPC sends one to every block prefilter, whatever its `include_*`.
+            if let Some(block_filter) = &prefilter.block {
                 matches.block.push(filter_id.clone());
                 if block_filter.include_entries {
                     matches.wants_entries = true;
+                }
+                if block_filter.include_transactions || block_filter.include_accounts {
+                    warn!(
+                        %filter_id,
+                        "The jetstreamer source sends blocks without transactions or accounts"
+                    );
                 }
             }
 
@@ -260,7 +286,10 @@ impl ShipsternStreamHandler {
                     );
                 }
 
-                matches.transaction.push(filter_id.clone());
+                matches.transaction.push(TransactionMatch {
+                    filter_id: filter_id.clone(),
+                    failed: transaction.failed,
+                });
             }
         }
 
@@ -466,16 +495,21 @@ impl ShipsternStreamHandler {
                     "Surfacing possibly leader-skipped slot on side channel"
                 );
 
-                if let Some(skipped_slots_tx) = &self.skipped_slots_tx {
-                    skipped_slots_tx
-                        .send(PossibleLeaderSkippedEvent { slot })
-                        .await
-                        .map_err(|e| {
-                            let error_msg =
-                                format!("Failed to send possible leader-skipped slot: {}", e);
-                            error!("{}", error_msg);
-                            Box::new(Error::ChannelSend(error_msg)) as SharedError
-                        })?;
+                let Some(skipped_slots_tx) = &self.skipped_slots_tx else {
+                    return Ok(());
+                };
+
+                if skipped_slots_tx
+                    .send(PossibleLeaderSkippedEvent { slot })
+                    .await
+                    .is_err()
+                    && !self.skipped_slots_closed.swap(true, Ordering::SeqCst)
+                {
+                    warn!(
+                        slot,
+                        "The leader-skipped slot receiver is gone; skipped slots are no longer \
+                         reported"
+                    );
                 }
             },
         }
@@ -492,11 +526,19 @@ impl ShipsternStreamHandler {
             "Processing transaction"
         );
 
-        // Use cached matches
-        if self.transaction_matches.is_empty() {
+        let failed = tx_data.transaction_status_meta.status.is_err();
+        let filters: Vec<String> = self
+            .transaction_matches
+            .iter()
+            .filter(|m| m.failed.is_none_or(|want| want == failed))
+            .map(|m| m.filter_id.clone())
+            .collect();
+
+        if filters.is_empty() {
             debug!(
                 signature = ?tx_data.signature,
                 slot = tx_data.slot,
+                failed,
                 "No filters matched, skipping transaction"
             );
             return Ok(());
@@ -517,13 +559,13 @@ impl ShipsternStreamHandler {
 
         debug!(
             slot = tx_data.slot,
-            filters = ?self.transaction_matches,
+            filters = ?filters,
             "Sending transaction update with {} filter matches",
-            self.transaction_matches.len()
+            filters.len()
         );
 
         self.send(
-            self.transaction_matches.clone(),
+            filters,
             UpdateOneof::Transaction(yellowstone_grpc_proto::geyser::SubscribeUpdateTransaction {
                 slot: tx_data.slot,
                 transaction: transaction_info,
@@ -538,7 +580,8 @@ impl ShipsternStreamHandler {
 #[derive(Debug, Clone, serde::Deserialize, clap::Args)]
 #[serde(rename_all = "kebab-case")]
 pub struct JetstreamSourceConfig {
-    /// Old Faithful archive URL
+    /// Base URL (or `s3://` URI) the CAR files are downloaded from, applied as
+    /// `JETSTREAMER_HTTP_BASE_URL`. The public archive is `https://files.old-faithful.net`.
     #[arg(long, env)]
     pub archive_url: String,
 
@@ -547,19 +590,23 @@ pub struct JetstreamSourceConfig {
     pub range: SlotRangeConfig,
 
     /// Number of parallel threads
-    #[arg(long, env, default_value = "4")]
+    #[arg(long, env, default_value_t = default_threads())]
+    #[serde(default = "default_threads")]
     pub threads: usize,
 
     /// Network name (mainnet, testnet, devnet)
-    #[arg(long, env, default_value = "mainnet")]
+    #[arg(long, env, default_value_t = default_network())]
+    #[serde(default = "default_network")]
     pub network: String,
 
     /// Compact index base URL
-    #[arg(long, env, default_value = "https://files.old-faithful.net")]
+    #[arg(long, env, default_value_t = default_compact_index_base_url())]
+    #[serde(default = "default_compact_index_base_url")]
     pub compact_index_base_url: String,
 
     /// Network capacity in MB
-    #[arg(long, env, default_value = "1000")]
+    #[arg(long, env, default_value_t = default_network_capacity_mb())]
+    #[serde(default = "default_network_capacity_mb")]
     pub network_capacity_mb: usize,
 
     /// Sequential mode: single firehose worker thread with parallel ripget
@@ -603,6 +650,14 @@ pub struct JetstreamSourceConfig {
     #[arg(skip)]
     pub shutdown_signal_tx: Option<broadcast::Sender<()>>,
 }
+
+fn default_threads() -> usize { 4 }
+
+fn default_network() -> String { "mainnet".to_string() }
+
+fn default_compact_index_base_url() -> String { "https://files.old-faithful.net".to_string() }
+
+fn default_network_capacity_mb() -> usize { 1000 }
 
 fn default_stats_interval_slots() -> u64 { 10_000 }
 
@@ -673,8 +728,16 @@ impl SlotRangeConfig {
             },
             (None, None, Some(epoch)) => {
                 const SLOTS_PER_EPOCH: u64 = 432_000;
-                let start = epoch * SLOTS_PER_EPOCH;
-                let end = (epoch + 1) * SLOTS_PER_EPOCH;
+                let (Some(start), Some(end)) = (
+                    epoch.checked_mul(SLOTS_PER_EPOCH),
+                    epoch
+                        .checked_add(1)
+                        .and_then(|next| next.checked_mul(SLOTS_PER_EPOCH)),
+                ) else {
+                    return Err(Error::InvalidConfig(format!(
+                        "epoch {epoch} is past the last slot"
+                    )));
+                };
                 info!(
                     epoch,
                     start_slot = start,
@@ -1507,6 +1570,219 @@ slot-end = 2000
             matches!(downcast, Error::EntryBufferPoisoned(_)),
             "expected EntryBufferPoisoned, got {downcast:?}"
         );
+    }
+
+    /// A transaction with `status` and no message, as the firehose hands it over.
+    fn transaction_data(status: solana_transaction::TransactionResult<()>) -> TransactionData {
+        TransactionData {
+            slot: 42,
+            transaction_slot_index: 0,
+            signature: solana_signature::Signature::default(),
+            message_hash: solana_hash::Hash::default(),
+            is_vote: false,
+            transaction_status_meta: solana_transaction_status::TransactionStatusMeta {
+                status,
+                ..Default::default()
+            },
+            transaction: Default::default(),
+        }
+    }
+
+    /// Each transaction filter gets only the status its `failed` asks for, as on gRPC.
+    #[tokio::test]
+    async fn transaction_filters_receive_only_the_status_they_ask_for() {
+        use shipstern_core::{Prefilter, TransactionPrefilter};
+
+        let mut prefilters = std::collections::HashMap::new();
+        for (filter_id, failed) in [
+            ("successful", Some(false)),
+            ("any", None),
+            ("failed", Some(true)),
+        ] {
+            prefilters.insert(filter_id.to_string(), Prefilter {
+                transaction: Some(TransactionPrefilter {
+                    failed,
+                    ..TransactionPrefilter::default()
+                }),
+                ..Prefilter::default()
+            });
+        }
+
+        let (updates_tx, mut updates_rx) = mpsc::channel(4);
+        let handler = ShipsternStreamHandler::new(updates_tx, None, Filters::new(prefilters));
+
+        for (status, expected) in [
+            (Ok(()), ["any", "successful"]),
+            (Err(solana_transaction::TransactionError::AccountInUse), [
+                "any", "failed",
+            ]),
+        ] {
+            handler
+                .process_transaction(transaction_data(status))
+                .await
+                .expect("transaction emission");
+
+            let mut filters = updates_rx
+                .recv()
+                .await
+                .expect("update")
+                .expect("ok")
+                .filters;
+            filters.sort();
+            assert_eq!(filters, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_transaction_is_not_sent_to_a_default_filter() {
+        use shipstern_core::{Prefilter, TransactionPrefilter};
+
+        let filters = filters_with("default", Prefilter {
+            transaction: Some(TransactionPrefilter::default()),
+            ..Prefilter::default()
+        });
+        let (updates_tx, mut updates_rx) = mpsc::channel(4);
+        let handler = ShipsternStreamHandler::new(updates_tx, None, filters);
+
+        handler
+            .process_transaction(transaction_data(Err(
+                solana_transaction::TransactionError::AccountInUse,
+            )))
+            .await
+            .expect("skipping is not an error");
+
+        assert!(
+            updates_rx.try_recv().is_err(),
+            "no update for a failed transaction"
+        );
+    }
+
+    /// The side channel is optional: once its receiver is gone the replay goes on,
+    /// rather than failing the slot for the firehose to retry with no limit.
+    #[tokio::test]
+    async fn a_dropped_skipped_slot_receiver_does_not_stall_the_replay() {
+        use shipstern_core::{Prefilter, SlotPrefilter};
+
+        let filters = filters_with("wants-slots", Prefilter {
+            slot: Some(SlotPrefilter::default()),
+            ..Prefilter::default()
+        });
+        let (updates_tx, mut updates_rx) = mpsc::channel(4);
+        let (skipped_tx, skipped_rx) = mpsc::channel(4);
+        let handler = ShipsternStreamHandler::new(updates_tx, Some(skipped_tx), filters);
+        drop(skipped_rx);
+
+        for slot in [40, 41] {
+            handler
+                .process_block(BlockData::PossibleLeaderSkipped { slot })
+                .await
+                .expect("a closed side channel must not fail the slot");
+        }
+        handler
+            .process_block(sample_block())
+            .await
+            .expect("block emission");
+
+        let update = updates_rx.recv().await.expect("update").expect("ok");
+        assert!(matches!(update.update_oneof, Some(UpdateOneof::Slot(_))));
+        assert!(!handler.receiver_closed.load(Ordering::SeqCst));
+    }
+
+    /// gRPC sends a block to every block prefilter, including one that only sets
+    /// `accounts_include`.
+    #[tokio::test]
+    async fn a_block_prefilter_without_include_flags_receives_blocks() {
+        let filters = filters_with(
+            "block-accounts",
+            shipstern_core::Prefilter::builder()
+                .block_accounts_include([[1u8; 32]])
+                .build()
+                .unwrap(),
+        );
+        let (updates_tx, mut updates_rx) = mpsc::channel(4);
+        let handler = ShipsternStreamHandler::new(updates_tx, None, filters);
+
+        handler
+            .process_block(sample_block())
+            .await
+            .expect("block emission");
+
+        let update = updates_rx.try_recv().expect("a block update").expect("ok");
+        assert_eq!(update.filters, vec!["block-accounts".to_string()]);
+        assert!(matches!(update.update_oneof, Some(UpdateOneof::Block(_))));
+    }
+
+    #[test]
+    fn archive_url_is_part_of_the_process_env() {
+        let mut config: JetstreamSourceConfig = toml::from_str(MINIMAL_TOML).expect("minimal TOML");
+        config.archive_url = "https://mirror.internal".to_string();
+
+        let expected = ProcessEnvConfig::from_config(&config);
+        assert_eq!(expected.archive_url, "https://mirror.internal");
+
+        let actual = ProcessEnvConfig {
+            archive_url: "https://files.old-faithful.net".to_string(),
+            ..expected.clone()
+        };
+        let err = expected
+            .validate_matches(&actual)
+            .expect_err("a different archive URL is a mismatch");
+        assert!(
+            err.to_string().contains("JETSTREAMER_HTTP_BASE_URL"),
+            "{err}"
+        );
+
+        expected
+            .validate_matches(&expected.clone())
+            .expect("identical env matches");
+    }
+
+    const MINIMAL_TOML: &str = r#"
+archive-url = "https://files.old-faithful.net"
+
+[range]
+epoch = 800
+"#;
+
+    #[test]
+    fn a_minimal_toml_config_takes_the_cli_defaults() {
+        let config: JetstreamSourceConfig = toml::from_str(MINIMAL_TOML).expect("minimal TOML");
+
+        assert_eq!(config.threads, 4);
+        assert_eq!(config.network, "mainnet");
+        assert_eq!(
+            config.compact_index_base_url,
+            "https://files.old-faithful.net"
+        );
+        assert_eq!(config.network_capacity_mb, 1000);
+        assert_eq!(config.stats_interval_slots, 10_000);
+    }
+
+    #[test]
+    fn an_epoch_past_the_last_slot_is_rejected() {
+        let last_epoch = u64::MAX / 432_000;
+        for epoch in [last_epoch, u64::MAX] {
+            let config = SlotRangeConfig {
+                slot_start: None,
+                slot_end: None,
+                epoch: Some(epoch),
+            };
+            assert!(
+                matches!(config.to_slot_range(), Err(Error::InvalidConfig(_))),
+                "epoch {epoch}"
+            );
+        }
+    }
+
+    #[test]
+    fn transaction_status_meta_keeps_cost_units() {
+        let out =
+            convert::transaction_status_meta(solana_transaction_status::TransactionStatusMeta {
+                cost_units: Some(42),
+                ..Default::default()
+            });
+
+        assert_eq!(out.cost_units, Some(42));
     }
 
     /// Build a `Filters` set holding a single prefilter under `filter_id`.
@@ -3118,7 +3394,7 @@ mod convert {
             }),
             return_data_none,
             compute_units_consumed: meta.compute_units_consumed,
-            cost_units: None,
+            cost_units: meta.cost_units,
         }
     }
 

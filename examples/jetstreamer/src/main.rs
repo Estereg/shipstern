@@ -147,8 +147,8 @@ struct Opts {
     #[arg(long, default_value = "3")]
     threads: usize,
 
-    /// Archive URL
-    #[arg(long, default_value = "https://api.old-faithful.net")]
+    /// Base URL the CAR files are downloaded from
+    #[arg(long, default_value = "https://files.old-faithful.net")]
     archive_url: String,
 
     /// Emit a firehose progress stats line every N slots (0 disables)
