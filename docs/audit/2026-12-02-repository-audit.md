@@ -134,3 +134,14 @@ senzenn force-pushed #490 (`9c66eec1`) and #494 (`1a66a4a9`). #490 no longer car
 - #348 waits on a maintainer answer before a PR.
 - Upstream CI does not run automatically on fork PRs (needs approval); our validation relies on fork CI.
 - `cargo deny` advisories pass only with 4 ignored RUSTSEC entries (Solana transitive deps).
+
+## 9. Update 2026-12-03 02:15 UTC (full re-check)
+
+- **Upstream `main` moved to `158a3540`**: #490 merged 2026-12-02 18:03 UTC. Fork `main` fast-forwarded to the same commit. Tags and workflows still identical.
+- **Counts now:** upstream PRs 92 open / 261 merged; issues 7 open / 69 closed (no issue activity). Fork PRs: 24, all closed.
+- **Replaced by #490, now closed by us:** #399, #411, #459, #465. Checked against `main` first: same behaviour and equivalent tests are there.
+- **Our open PRs: 83.** 45 merge cleanly. 37 conflict in `CHANGELOG.md` only (#490 added lines in the same block). #486 conflicts in `confidential_transfer_fee.rs`; it is one of the PRs #494 replaces.
+- **Maintainer PRs:** #494 (`3ce4368f`, green CI) and #493 mergeable; #491, #492 conflict with the new `main`. #392 conflicts too.
+- **Maintainer note on #494 (2026-12-02 18:09 UTC):** will merge #494 as is, without the offered wrong-length test; for new bugs, open an issue first and agree on the fix before a PR.
+
+Pending: the 37 CHANGELOG conflicts are not resolved yet. #491–#494 each touch the same CHANGELOG block, so resolving now would have to be repeated after each merge; do it once they land, together with the `prep/*` rebases.
