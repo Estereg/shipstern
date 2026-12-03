@@ -242,7 +242,7 @@ impl ExtensionInstructionParser for TransferFeeIx {
             } => {
                 check_min_accounts_req(accounts_len, 3)?;
 
-                // As the program: num_signers = rest.len().saturating_sub(num_token_accounts).
+                // Same split as Token-2022: the last num_token_accounts accounts are the sources.
                 let rest = &ix.accounts[3..];
                 let (signers, sources) =
                     rest.split_at(rest.len().saturating_sub(num_token_accounts as usize));
