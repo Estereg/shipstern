@@ -184,50 +184,104 @@ fn read_tail_candidate_in_range(
         })?;
 
     let deadline = Instant::now() + STARTUP_CHECKPOINT_SCAN_DEADLINE;
-    let mut latest: Option<LastCommittedCandidate> = None;
 
-    loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(latest);
-        };
+    // Ends when the deadline passes.
+    let events = std::iter::from_fn(|| loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
 
         let message = match consumer.poll(remaining.min(Duration::from_millis(50))) {
             Some(Ok(message)) => message,
-            Some(Err(KafkaError::PartitionEOF(eof_partition))) => {
-                // The high watermark is the next offset to be written, and a transaction
-                // ends in a control record the consumer never delivers, so no message
-                // ever reaches `scan_high`. The end-of-partition event is the end signal.
-                if eof_partition == partition_id {
-                    return Ok(latest);
-                }
-
-                continue;
+            Some(Err(KafkaError::PartitionEOF(eof_partition))) if eof_partition == partition_id => {
+                return Some(TailScanEvent::PartitionEof);
             },
+            Some(Err(KafkaError::PartitionEOF(_))) | None => continue,
             Some(Err(error)) => {
-                tracing::debug!(
+                tracing::warn!(
                     topic,
                     partition = partition_id,
                     scan_low,
                     scan_high,
                     ?error,
-                    "Ignoring Kafka poll error while scanning startup checkpoint"
+                    "Kafka poll error while scanning startup checkpoint"
                 );
                 continue;
             },
-            None => continue,
         };
 
         if message.partition() != partition_id || message.offset() < scan_low {
             continue;
         }
 
-        let Some(payload) = message.payload() else {
-            continue;
+        return Some(TailScanEvent::Record {
+            offset: message.offset(),
+            slot: message
+                .payload()
+                .and_then(parse_last_committed_payload)
+                .map(|commit| commit.slot),
+        });
+    });
+
+    last_candidate_of_complete_scan(events, scan_high).map_err(|incomplete| {
+        format!(
+            "Startup checkpoint scan of topic {topic} partition {partition_id} timed out after \
+             {:?} at offset {} of [{scan_low}, {scan_high}); refusing to resume from a checkpoint \
+             that may not be the last one",
+            STARTUP_CHECKPOINT_SCAN_DEADLINE, incomplete.last_offset
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailScanEvent {
+    /// A record of the scanned partition at or above the scan start. `slot` is `None` when
+    /// the payload is not a checkpoint.
+    Record {
+        offset: i64,
+        slot: Option<u64>,
+    },
+    PartitionEof,
+}
+
+/// The scan stopped before it reached the end of its range.
+#[derive(Debug, PartialEq, Eq)]
+struct IncompleteTailScan {
+    last_offset: i64,
+}
+
+/// Returns the last checkpoint of the scanned range. `events` ends when the scan deadline
+/// passes.
+///
+/// The scan is complete at partition EOF, or at a record at offset `scan_high - 1`. A
+/// transactional topic ends in a control record the consumer never delivers, so only EOF
+/// ends that scan. A scan that saw a checkpoint but stopped before the end is an error: a
+/// later offset may hold a newer checkpoint. A scan that saw no checkpoint returns `None`,
+/// and the caller reports a missing checkpoint.
+fn last_candidate_of_complete_scan(
+    events: impl IntoIterator<Item = TailScanEvent>,
+    scan_high: i64,
+) -> Result<Option<LastCommittedCandidate>, IncompleteTailScan> {
+    let mut latest: Option<LastCommittedCandidate> = None;
+    let mut last_offset = None;
+
+    for event in events {
+        let TailScanEvent::Record { offset, slot } = event else {
+            return Ok(latest);
         };
 
-        if let Some(candidate) = parse_last_committed_candidate(message.offset(), payload) {
-            latest = Some(candidate);
+        last_offset = Some(offset);
+
+        if let Some(slot) = slot {
+            latest = Some(LastCommittedCandidate { slot, offset });
         }
+
+        if offset >= scan_high - 1 {
+            return Ok(latest);
+        }
+    }
+
+    match (latest, last_offset) {
+        (Some(_), Some(last_offset)) => Err(IncompleteTailScan { last_offset }),
+        _ => Ok(None),
     }
 }
 
@@ -241,16 +295,6 @@ fn parse_last_committed_payload(payload: &[u8]) -> Option<LastCommitted> {
                 .and_then(|v| v.get("slot")?.as_u64())
                 .map(|slot| LastCommitted { slot })
         })
-}
-
-fn parse_last_committed_candidate(
-    message_offset: i64,
-    payload: &[u8],
-) -> Option<LastCommittedCandidate> {
-    parse_last_committed_payload(payload).map(|commit| LastCommittedCandidate {
-        slot: commit.slot,
-        offset: message_offset,
-    })
 }
 
 #[cfg(test)]
@@ -293,18 +337,54 @@ mod tests {
         assert!(err.contains("KAFKA_SASL_USERNAME is missing"), "{err}");
     }
 
-    #[test]
-    fn parse_last_committed_candidate_preserves_message_offset() {
-        let payload = br#"{"slot":101}"#;
+    fn record(offset: i64, slot: Option<u64>) -> TailScanEvent {
+        TailScanEvent::Record { offset, slot }
+    }
 
-        let parsed = parse_last_committed_candidate(42, payload);
+    #[test]
+    fn complete_tail_scan_returns_the_last_checkpoint() {
+        let at_eof = [record(10, Some(41)), record(11, Some(42)), record(12, None)];
+        let at_eof = at_eof.into_iter().chain([TailScanEvent::PartitionEof]);
 
         assert_eq!(
-            parsed,
-            Some(LastCommittedCandidate {
-                slot: 101,
-                offset: 42,
-            })
+            last_candidate_of_complete_scan(at_eof, 14),
+            Ok(Some(LastCommittedCandidate {
+                slot: 42,
+                offset: 11
+            }))
+        );
+
+        let at_last_offset = [record(10, Some(41)), record(11, Some(42))];
+
+        assert_eq!(
+            last_candidate_of_complete_scan(at_last_offset, 12),
+            Ok(Some(LastCommittedCandidate {
+                slot: 42,
+                offset: 11
+            }))
+        );
+    }
+
+    #[test]
+    fn tail_scan_cut_off_by_the_deadline_is_an_error() {
+        let events = [record(10, Some(41)), record(11, Some(42)), record(12, None)];
+
+        assert_eq!(
+            last_candidate_of_complete_scan(events, 20),
+            Err(IncompleteTailScan { last_offset: 12 })
+        );
+    }
+
+    #[test]
+    fn tail_scan_without_a_checkpoint_returns_none() {
+        assert_eq!(last_candidate_of_complete_scan([], 20), Ok(None));
+        assert_eq!(
+            last_candidate_of_complete_scan([record(10, None)], 20),
+            Ok(None)
+        );
+        assert_eq!(
+            last_candidate_of_complete_scan([TailScanEvent::PartitionEof], 20),
+            Ok(None)
         );
     }
 

@@ -297,7 +297,7 @@ impl KafkaSinkBuilder {
         KafkaSink {
             instruction_parsers: self.instruction_parsers,
             account_parsers: self.account_parsers,
-            schema_ids: HashMap::new(),
+            schemas_by_topic: HashMap::new(),
         }
     }
 
@@ -312,8 +312,9 @@ impl KafkaSinkBuilder {
 pub struct KafkaSink {
     instruction_parsers: Vec<Arc<dyn DynInstructionParser>>,
     account_parsers: Vec<Arc<dyn DynAccountParser>>,
-    /// Map of topic -> schema info for encoding with Confluent wire format.
-    schema_ids: HashMap<String, RegisteredSchema>,
+    /// Schema of each decoded topic, for encoding with Confluent wire format. A decoded
+    /// topic without an entry is written as raw protobuf.
+    schemas_by_topic: HashMap<String, RegisteredSchema>,
 }
 
 struct InstructionRecordContext<'a> {
@@ -340,35 +341,43 @@ impl KafkaSink {
 
     /// Set schema IDs for encoding messages with Confluent wire format.
     /// The key should be the subject name (e.g., "spl-token.instructions-value").
+    ///
+    /// Each parser topic uses the schema of its `"<topic>-value"` subject. A topic without
+    /// one is logged once here, and its records are written as raw protobuf.
     pub fn set_schema_ids(&mut self, schemas: HashMap<String, RegisteredSchema>) {
-        for (subject, schema) in &schemas {
+        let decoded_topics: BTreeSet<&str> = self
+            .instruction_parsers
+            .iter()
+            .map(|p| p.topic())
+            .chain(self.account_parsers.iter().map(|p| p.topic()))
+            .collect();
+
+        let mut schemas_by_topic = HashMap::new();
+
+        for topic in decoded_topics {
+            let subject = format!("{topic}-value");
+
+            let Some(schema) = schemas.get(&subject) else {
+                tracing::warn!(
+                    topic,
+                    subject,
+                    available_subjects = ?schemas.keys().collect::<Vec<_>>(),
+                    "No schema found for topic; its records are written as raw protobuf"
+                );
+                continue;
+            };
+
             tracing::debug!(
                 subject,
                 schema_id = schema.schema_id,
                 message_index = schema.message_index,
                 "Registered schema for encoding"
             );
+
+            schemas_by_topic.insert(topic.to_string(), schema.clone());
         }
 
-        self.schema_ids = schemas;
-    }
-
-    /// Get schema ID for a topic (looks up "<topic>-value" subject).
-    fn get_schema_for_topic(&self, topic: &str) -> Option<&RegisteredSchema> {
-        let subject = format!("{}-value", topic);
-
-        let result = self.schema_ids.get(&subject);
-
-        if result.is_none() {
-            tracing::warn!(
-                topic,
-                subject,
-                available_subjects = ?self.schema_ids.keys().collect::<Vec<_>>(),
-                "No schema found for topic"
-            );
-        }
-
-        result
+        self.schemas_by_topic = schemas_by_topic;
     }
 
     // --- Instruction parsing ---
@@ -472,7 +481,7 @@ impl KafkaSink {
     /// Encode payload with Confluent wire format if a schema is registered for the topic,
     /// otherwise return the raw protobuf bytes.
     fn encode_payload_for_topic(&self, topic: &str, raw_data: Vec<u8>) -> Vec<u8> {
-        match self.get_schema_for_topic(topic) {
+        match self.schemas_by_topic.get(topic) {
             Some(schema) => {
                 let indices: &[i32] = if schema.message_index == 0 {
                     &[] // First message: empty array per Confluent spec
@@ -765,7 +774,7 @@ mod tests {
     use super::KafkaSinkBuilder;
     #[cfg(feature = "experimental-account-parser")]
     use crate::events::RawAccountEvent;
-    use crate::events::RawInstructionEvent;
+    use crate::{events::RawInstructionEvent, schema_registry::RegisteredSchema};
 
     #[derive(Clone, Copy)]
     enum TestInstructionOutcome {
@@ -934,6 +943,87 @@ mod tests {
                 rent_epoch: 0,
             }),
         }
+    }
+
+    /// Counts `WARN` events emitted while it is the default subscriber.
+    struct WarnCounter(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for WarnCounter {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn count_warnings<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let warnings = Arc::new(AtomicUsize::new(0));
+
+        let result = tracing::subscriber::with_default(WarnCounter(warnings.clone()), f);
+
+        (result, warnings.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn topic_without_schema_warns_once_and_writes_raw_protobuf() {
+        let parser = |program_id: Pubkey| TestInstructionParser {
+            program_id,
+            outcome: TestInstructionOutcome::Parsed,
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let (with_schema, without_schema) = (Pubkey::from([1; 32]), Pubkey::from([2; 32]));
+
+        let mut sink = KafkaSinkBuilder::new()
+            .instruction_parser(parser(with_schema), "a", "a.instructions")
+            .instruction_parser(parser(without_schema), "b", "b.instructions")
+            .build();
+
+        let schemas = [("a.instructions-value".to_string(), RegisteredSchema {
+            schema_id: 7,
+            message_index: 4,
+        })];
+
+        let ((), setup_warnings) =
+            count_warnings(|| sink.set_schema_ids(schemas.into_iter().collect()));
+
+        assert_eq!(setup_warnings, 1);
+
+        let raw = TestInstructionMessage { value: 42 }.encode_to_vec();
+
+        let parse = |program: Pubkey| {
+            let ix = instruction_with_program(program);
+
+            futures::executor::block_on(sink.parse_instruction(100, 0, b"sig", &ix.path, &ix))
+                .0
+                .expect("decoded record")
+                .payload
+        };
+
+        let (payloads, parse_warnings) =
+            count_warnings(|| [without_schema, without_schema, with_schema].map(parse));
+
+        assert_eq!(parse_warnings, 0);
+        assert_eq!(payloads[0], raw);
+        assert_eq!(payloads[1], raw);
+        // Magic byte, schema ID 7, one message index (zig-zag 2), index 4 (zig-zag 8).
+        assert_eq!(
+            payloads[2],
+            [&[0x00, 0, 0, 0, 7, 0x02, 0x08][..], &raw].concat()
+        );
     }
 
     #[test]

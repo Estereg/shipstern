@@ -100,6 +100,13 @@ impl shipstern::Handler<TransactionUpdate, TransactionUpdate> for BufferingHandl
             Err(e) => {
                 tracing::warn!(?e, slot, tx_index, "Failed to parse instructions");
 
+                // None of its instructions reach Kafka; the slot's error count records that.
+                self.cancelable_send(
+                    self.handle
+                        .send_parse_stats(slot, bank_id, ParseStatsKind::InstructionError)
+                        .await,
+                );
+
                 self.cancelable_send(self.handle.send_transaction_parsed(slot, bank_id).await);
 
                 return Ok(());
@@ -290,6 +297,55 @@ impl shipstern::Handler<AccountUpdate, AccountUpdate> for PassthroughAccountHand
             self.cancel.cancel();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use shipstern::Handler;
+    use shipstern_block_coordinator::CoordinatorMessage;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::sink::KafkaSinkBuilder;
+
+    #[tokio::test]
+    async fn transaction_without_instructions_to_build_counts_as_an_instruction_error() {
+        // Succeeded, but without the transaction body the instructions cannot be built.
+        let update = TransactionUpdate {
+            slot: 100,
+            bank_id: 7,
+            transaction: Some(Default::default()),
+        };
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let handler = BufferingHandler::new(
+            KafkaSinkBuilder::new().build(),
+            CoordinatorHandle::new(tx),
+            CancellationToken::new(),
+        );
+
+        handler
+            .handle(&update, &update)
+            .await
+            .expect("handle transaction update");
+
+        drop(handler);
+
+        let mut messages = Vec::new();
+        while let Some(message) = rx.recv().await {
+            messages.push(match message {
+                CoordinatorMessage::ParseStats { kind, .. } => format!("{kind:?}"),
+                CoordinatorMessage::TransactionParsed { .. } => "TransactionParsed".to_string(),
+                _ => "other".to_string(),
+            });
+        }
+
+        assert_eq!(messages, [
+            "TransactionStatusSucceeded",
+            "InstructionError",
+            "TransactionParsed"
+        ]);
     }
 }
 

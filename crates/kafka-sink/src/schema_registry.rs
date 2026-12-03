@@ -13,9 +13,11 @@ pub struct SchemaDefinition {
     pub subject: String,
     /// The protobuf schema content.
     pub schema: &'static str,
-    /// Index of the message type within the schema (0-indexed from the last message).
-    /// For a schema with only one message, this should be 0.
-    /// For our TokenProgramInstruction which is the last message, this is 0.
+    /// Index of the record's message type among the top-level `message` definitions in
+    /// `schema`, counting from 0 at the first one, as in the Confluent wire format.
+    ///
+    /// Example: for a schema that declares `PublicKey`, `FillArgs` and then `Instructions`,
+    /// records of type `Instructions` need `message_index: 2`.
     pub message_index: i32,
 }
 
@@ -213,6 +215,17 @@ pub fn ensure_schemas_registered(
 ) -> io::Result<HashMap<String, RegisteredSchema>> {
     config.validate_credentials()?;
 
+    if config.sasl_username.is_some()
+        && config.schema_registry_username.is_none()
+        && config.schema_registry_credentials().is_none()
+    {
+        tracing::warn!(
+            url = %config.schema_registry_url,
+            "Not sending the Kafka SASL credentials to a plain-HTTP Schema Registry; set \
+             SCHEMA_REGISTRY_USERNAME and SCHEMA_REGISTRY_PASSWORD if it needs auth"
+        );
+    }
+
     let base_url = &config.schema_registry_url;
     let mut registered = HashMap::new();
 
@@ -253,6 +266,14 @@ pub fn ensure_schemas_registered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_format_frames_a_non_zero_message_index() {
+        let framed = wrap_payload_with_confluent_wire_format(7, &[4], &[0xaa, 0xbb]);
+
+        // Magic byte, schema ID 7 big-endian, one index (zig-zag 2), index 4 (zig-zag 8).
+        assert_eq!(framed, [0x00, 0, 0, 0, 7, 0x02, 0x08, 0xaa, 0xbb]);
+    }
 
     #[test]
     fn incompatible_schema_does_not_use_the_latest_schema_id() {
@@ -303,8 +324,10 @@ mod tests {
 
         let config = KafkaSinkConfig {
             schema_registry_url: server.url(),
-            sasl_username: Some("user".into()),
-            sasl_password: Some("pass".into()),
+            sasl_username: Some("kafka-user".into()),
+            sasl_password: Some("kafka-pass".into()),
+            schema_registry_username: Some("user".into()),
+            schema_registry_password: Some("pass".into()),
             ..Default::default()
         };
 
@@ -318,12 +341,12 @@ mod tests {
     }
 
     #[test]
-    fn schema_registry_auth_falls_back_to_sasl_creds() {
+    fn plain_http_schema_registry_does_not_get_the_sasl_password() {
         let mut server = mockito::Server::new();
 
         let mock = server
             .mock("GET", "/subjects")
-            .match_header("authorization", "Basic dXNlcjpwYXNz")
+            .match_header("authorization", mockito::Matcher::Missing)
             .with_status(200)
             .with_body("[]")
             .create();

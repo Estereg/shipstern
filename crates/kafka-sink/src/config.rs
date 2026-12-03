@@ -95,6 +95,11 @@ pub struct KafkaSinkConfig {
     ///
     /// When set, buffered sinks can atomically commit all records for a slot and
     /// the slot checkpoint marker in a single Kafka transaction.
+    ///
+    /// Each transactional sink (`TransactionSlotSink`, `AccountSlotSink`) needs its own
+    /// producer with its own `transactional_id`. Two sinks cannot share a producer, because
+    /// one producer has one open transaction at a time. Two producers with the same id fence
+    /// each other: the later `init_transactions` makes the earlier producer fail fatally.
     #[serde(default)]
     pub transactional_id: Option<String>,
 
@@ -124,12 +129,13 @@ pub struct KafkaSinkConfig {
     #[serde(default, skip_serializing)]
     pub sasl_password: Option<String>,
 
-    /// Schema Registry username. Falls back to sasl_username when unset.
+    /// Schema Registry username. When unset, the SASL credentials are used instead, but
+    /// only for an `https://` Schema Registry URL.
     #[serde(default)]
     pub schema_registry_username: Option<String>,
 
-    /// Schema Registry password. Falls back to sasl_password when unset.
-    /// Redacted from Debug and Serialize output.
+    /// Schema Registry password. When unset, the SASL credentials are used instead, but
+    /// only for an `https://` Schema Registry URL. Redacted from Debug and Serialize output.
     #[serde(default, skip_serializing)]
     pub schema_registry_password: Option<String>,
 }
@@ -287,29 +293,35 @@ impl KafkaSinkConfig {
     }
 
     /// Apply Basic Auth to a reqwest RequestBuilder for Schema Registry.
-    ///
-    /// Uses dedicated schema_registry pair if both set, otherwise falls back to
-    /// Kafka SASL pair. After validate_credentials(), each pair is guaranteed to
-    /// be "both or neither".
     pub fn apply_schema_registry_auth_if_configured(
         &self,
         req: reqwest::blocking::RequestBuilder,
     ) -> reqwest::blocking::RequestBuilder {
-        let creds = match (
-            &self.schema_registry_username,
-            &self.schema_registry_password,
-        ) {
-            (Some(u), Some(p)) => Some((u, p)),
-            _ => match (&self.sasl_username, &self.sasl_password) {
-                (Some(u), Some(p)) => Some((u, p)),
-                _ => None,
-            },
-        };
-
-        match creds {
+        match self.schema_registry_credentials() {
             Some((u, p)) => req.basic_auth(u, Some(p)),
             None => req,
         }
+    }
+
+    /// The Basic Auth credentials for the Schema Registry: the dedicated pair if set,
+    /// otherwise the Kafka SASL pair if the registry URL is `https://`. The SASL password
+    /// is never sent to a plain-HTTP registry.
+    pub(crate) fn schema_registry_credentials(&self) -> Option<(&str, &str)> {
+        if let (Some(u), Some(p)) = (
+            &self.schema_registry_username,
+            &self.schema_registry_password,
+        ) {
+            return Some((u, p));
+        }
+
+        let (Some(u), Some(p)) = (&self.sasl_username, &self.sasl_password) else {
+            return None;
+        };
+
+        let is_https =
+            reqwest::Url::parse(&self.schema_registry_url).is_ok_and(|url| url.scheme() == "https");
+
+        is_https.then_some((u.as_str(), p.as_str()))
     }
 }
 
@@ -413,6 +425,44 @@ mod tests {
         ] {
             config.validate_credentials().unwrap();
         }
+    }
+
+    #[test]
+    fn schema_registry_falls_back_to_sasl_credentials_only_over_https() {
+        let config = |url: &str, sr: Option<(&str, &str)>| KafkaSinkConfig {
+            schema_registry_url: url.to_string(),
+            sasl_username: Some("kafka-user".into()),
+            sasl_password: Some("kafka-pass".into()),
+            schema_registry_username: sr.map(|(u, _)| u.into()),
+            schema_registry_password: sr.map(|(_, p)| p.into()),
+            ..KafkaSinkConfig::default()
+        };
+
+        assert_eq!(
+            config("https://registry.example:8081", None).schema_registry_credentials(),
+            Some(("kafka-user", "kafka-pass"))
+        );
+        assert_eq!(
+            config("http://registry.example:8081", None).schema_registry_credentials(),
+            None
+        );
+        assert_eq!(
+            config("not a url", None).schema_registry_credentials(),
+            None
+        );
+        assert_eq!(
+            config("http://registry.example:8081", Some(("sr-user", "sr-pass")))
+                .schema_registry_credentials(),
+            Some(("sr-user", "sr-pass"))
+        );
+        assert_eq!(
+            config(
+                "https://registry.example:8081",
+                Some(("sr-user", "sr-pass"))
+            )
+            .schema_registry_credentials(),
+            Some(("sr-user", "sr-pass"))
+        );
     }
 
     #[test]

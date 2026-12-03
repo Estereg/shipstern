@@ -605,6 +605,9 @@ impl SlotWriteExecutor {
 }
 
 /// Consumes instruction slots from the coordinator and writes them to Kafka.
+///
+/// With `transactional_id` set, give this sink a producer of its own: see
+/// [`KafkaSinkConfig::transactional_id`].
 pub struct TransactionSlotSink {
     executor: SlotWriteExecutor,
     transaction_slots_topic: String,
@@ -702,6 +705,9 @@ pub enum AccountMsg {
 
 #[cfg(feature = "experimental-account-parser")]
 /// Writes buffered account slots to Kafka and publishes account slot checkpoints.
+///
+/// With `transactional_id` set, give this sink a producer of its own: see
+/// [`KafkaSinkConfig::transactional_id`].
 pub struct AccountSlotSink {
     executor: SlotWriteExecutor,
     account_slots_topic: String,
