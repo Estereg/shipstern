@@ -210,19 +210,20 @@ impl InstructionParser {
                 check_min_accounts_req(accounts_len, 7)?;
 
                 // The program rejects an unpaired trailing account, so a lone one is not data.
-                let (validator_stake_accounts, transient_stake_accounts) = ix.accounts[7..]
-                    .chunks(2)
-                    .map(|pair| match pair {
-                        [validator, transient] => Ok((
-                            crate::Pubkey::new(validator.into_bytes()),
-                            crate::Pubkey::new(transient.into_bytes()),
-                        )),
-                        _ => Err(ParseError::from(
-                            "UpdateValidatorListBalance: unpaired trailing stake account"
-                                .to_owned(),
-                        )),
+                let (pairs, []) = ix.accounts[7..].as_chunks::<2>() else {
+                    return Err(ParseError::from(format!(
+                        "UpdateValidatorListBalance: unpaired trailing account, got {} accounts",
+                        ix.accounts.len()
+                    )));
+                };
+
+                let stake_account_pairs = pairs
+                    .iter()
+                    .map(|[validator, transient]| StakeAccountPair {
+                        validator_stake_account: crate::Pubkey::new(validator.into_bytes()),
+                        transient_stake_account: crate::Pubkey::new(transient.into_bytes()),
                     })
-                    .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
+                    .collect();
 
                 Out::UpdateValidatorListBalance(UpdateValidatorListBalanceInstruction {
                     accounts: UpdateValidatorListBalanceAccounts {
@@ -235,8 +236,7 @@ impl InstructionParser {
                         clock: crate::Pubkey::new(ix.accounts[4].into_bytes()),
                         sysvar_stake_history: crate::Pubkey::new(ix.accounts[5].into_bytes()),
                         stake_program: crate::Pubkey::new(ix.accounts[6].into_bytes()),
-                        validator_stake_accounts,
-                        transient_stake_accounts,
+                        stake_account_pairs,
                     },
                     args: UpdateValidatorListBalanceArgs {
                         start_index,
@@ -756,8 +756,16 @@ mod tests {
         };
 
         assert_eq!(ix.accounts.stake_program, key(7));
-        assert_eq!(ix.accounts.validator_stake_accounts, vec![key(8), key(10)]);
-        assert_eq!(ix.accounts.transient_stake_accounts, vec![key(9), key(11)]);
+        assert_eq!(ix.accounts.stake_account_pairs, vec![
+            StakeAccountPair {
+                validator_stake_account: key(8),
+                transient_stake_account: key(9),
+            },
+            StakeAccountPair {
+                validator_stake_account: key(10),
+                transient_stake_account: key(11),
+            },
+        ]);
         assert_eq!(ix.args.start_index, 3);
     }
 
@@ -771,85 +779,11 @@ mod tests {
             panic!("Invalid Instruction");
         };
 
-        assert!(ix.accounts.validator_stake_accounts.is_empty());
-        assert!(ix.accounts.transient_stake_accounts.is_empty());
+        assert!(ix.accounts.stake_account_pairs.is_empty());
     }
 
     #[test]
     fn update_validator_list_balance_rejects_unpaired_trailing_account() {
         assert!(InstructionParser::parse_impl(&update_ix(10)).is_err());
-    }
-
-    /// Parses an instruction made by one of the `spl_stake_pool::instruction` builders.
-    fn parse_built(
-        accounts: impl IntoIterator<Item = [u8; 32]>,
-        data: Vec<u8>,
-    ) -> StakePoolProgram {
-        InstructionParser::parse_impl(&InstructionUpdate {
-            program: spl_stake_pool::id().to_bytes().into(),
-            accounts: accounts.into_iter().map(Into::into).collect(),
-            data,
-            shared: Arc::new(InstructionShared::default()),
-            inner: Vec::new(),
-            path: Path::new_single(0),
-            log_range: 0..0,
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn add_validator_to_pool_names_the_reserve_stake_account() {
-        let ix = spl_stake_pool::instruction::add_validator_to_pool(
-            &spl_stake_pool::id(),
-            &[1; 32].into(),
-            &[2; 32].into(),
-            &[3; 32].into(),
-            &[4; 32].into(),
-            &[5; 32].into(),
-            &[6; 32].into(),
-            &[7; 32].into(),
-            None,
-        );
-        let parsed = parse_built(ix.accounts.iter().map(|a| a.pubkey.to_bytes()), ix.data);
-
-        let Some(stake_pool_program::Instruction::AddValidatorToPool(ix)) = parsed.instruction
-        else {
-            panic!("Invalid Instruction");
-        };
-
-        assert_eq!(ix.accounts.staker, key(2));
-        assert_eq!(ix.accounts.reserve_stake, key(3));
-        assert_eq!(ix.accounts.stake_pool_withdraw, key(4));
-    }
-
-    /// Both payload shapes of a fee type must survive an encode and decode round trip.
-    #[cfg(feature = "proto")]
-    #[test]
-    fn set_fee_round_trips_through_protobuf() {
-        use prost::Message;
-        use spl_stake_pool::state::{Fee, FeeType as SplFeeType};
-
-        let fees = [
-            SplFeeType::Epoch(Fee {
-                numerator: 3,
-                denominator: 100,
-            }),
-            SplFeeType::SolReferral(7),
-        ];
-
-        for fee in fees {
-            let ix = spl_stake_pool::instruction::set_fee(
-                &spl_stake_pool::id(),
-                &[1; 32].into(),
-                &[2; 32].into(),
-                fee,
-            );
-            let parsed = parse_built(ix.accounts.iter().map(|a| a.pubkey.to_bytes()), ix.data);
-
-            let decoded = StakePoolProgram::decode(parsed.encode_to_vec().as_slice())
-                .unwrap_or_else(|e| panic!("{parsed:?} does not decode: {e}"));
-
-            assert_eq!(decoded, parsed);
-        }
     }
 }

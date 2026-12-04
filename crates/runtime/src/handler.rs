@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     pin::Pin,
 };
 
@@ -214,18 +214,14 @@ pub trait DynPipeline<T>: std::fmt::Debug + ParserId + GetPrefilter {
     /// server filter, so other members can bring transactions that this filter rejects.
     fn client_filter(&self) -> Option<&TransactionPrefilter> { None }
 
-    /// [`Self::handle`], reporting `false` when the parser filtered the value
-    /// out and no handler ran. The runtime counts the `_successful` metrics
-    /// with it. A pipeline that cannot tell reports `true`.
+    /// [`Self::handle`], returning `Ok(false)` when the parser filtered the
+    /// value out and no handler ran. The runtime calls this, not `handle`, and
+    /// counts only `Ok(true)` as successful. A wrapper must forward it.
     #[doc(hidden)]
     fn handle_reporting_filtered<'h>(
         &'h self,
         value: &'h T,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, PipelineErrors>> + Send + 'h>> {
-        let handled = self.handle(value);
-
-        Box::pin(async move { handled.await.map(|()| true) })
-    }
+    ) -> Pin<Box<dyn Future<Output = Result<bool, PipelineErrors>> + Send + 'h>>;
 }
 
 impl<T> DynPipeline<T> for std::convert::Infallible {
@@ -311,8 +307,8 @@ pub(crate) struct PipelineSets {
 }
 
 impl PipelineSets {
-    /// A parser ID registered under more than one pipeline kind.
-    pub fn id_shared_across_kinds(&self) -> Option<String> {
+    /// Every parser ID registered under more than one pipeline kind, sorted.
+    pub fn ids_shared_across_kinds(&self) -> BTreeSet<String> {
         let mut seen = HashSet::new();
 
         self.account
@@ -323,8 +319,9 @@ impl PipelineSets {
             .chain(self.block_footer.ids())
             .chain(self.block.ids())
             .chain(self.slot.ids())
-            .find(|id| !seen.insert(*id))
+            .filter(|id| !seen.insert(*id))
             .cloned()
+            .collect()
     }
 
     #[must_use]

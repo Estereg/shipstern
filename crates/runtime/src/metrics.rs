@@ -226,6 +226,7 @@ pub(crate) enum UpdateType {
     BlockFooter,
     Block,
     Instruction,
+    /// An unknown update, or a result the runtime must not count.
     Unknown,
     Slot,
 }
@@ -244,8 +245,8 @@ impl From<&UpdateOneof> for UpdateType {
     }
 }
 
-/// Count an update a pipeline handled. `Ok(false)` is one its parser filtered
-/// out, which neither succeeded nor failed.
+/// Counts one pipeline result in the counters of `update_type`. `Ok(false)`
+/// means the parser filtered the update out, so it counts nowhere.
 pub(crate) fn increment_processed_updates(
     handle_result: &Result<bool, PipelineErrors>,
     update_type: UpdateType,

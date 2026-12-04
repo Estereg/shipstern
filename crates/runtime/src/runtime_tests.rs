@@ -1032,19 +1032,39 @@ impl Parser for SlotIdFooterParser {
     async fn parse(&self, value: &Self::Input) -> ParseResult<Self::Output> { Ok(value.clone()) }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FooterIdSlotParser;
+
+impl Parser for FooterIdSlotParser {
+    type Input = SlotUpdate;
+    type Output = SlotUpdate;
+
+    fn id(&self) -> Cow<'static, str> { TEST_FOOTER_FILTER.into() }
+
+    fn prefilter(&self) -> Prefilter { Prefilter::default() }
+
+    async fn parse(&self, value: &Self::Input) -> ParseResult<Self::Output> { Ok(value.clone()) }
+}
+
 #[test]
 fn test_parser_id_shared_across_pipeline_kinds_is_a_build_error() {
+    // Two IDs are shared, so the error must list both, not only the first one found.
     let err = Runtime::builder()
         .slot(Pipeline::new(SlowSlotParser, [SlowSlotHandler(
             &UNCOUNTED_SLOTS,
         )]))
+        .slot(Pipeline::new(FooterIdSlotParser, [SlowSlotHandler(
+            &UNCOUNTED_SLOTS,
+        )]))
         .block_footer(Pipeline::new(SlotIdFooterParser, [FooterHandler]))
+        .block_footer(Pipeline::new(FooterParser, [FooterHandler]))
         .try_build_with(MockStreamEndSource, default_buffer_config())
         .unwrap_err();
 
     assert!(
-        matches!(&err, BuilderError::ParserIdCollision(id) if id == TEST_SLOT_FILTER),
-        "expected a collision on {TEST_SLOT_FILTER}, got {err:?}"
+        matches!(&err, BuilderError::ParserIdCollision(ids)
+            if ids.iter().eq([TEST_FOOTER_FILTER, TEST_SLOT_FILTER])),
+        "expected collisions on {TEST_FOOTER_FILTER} and {TEST_SLOT_FILTER}, got {err:?}"
     );
 }
 

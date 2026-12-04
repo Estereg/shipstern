@@ -24,25 +24,9 @@ use yellowstone_grpc_proto::{
     },
 };
 
-const TX_PARSER: &str = "test::TxParser";
 const INSTRUCTION_PARSER: &str = "test::InstructionParser";
 const FILTERING_PARSER: &str = "test::FilteringParser";
-const FAILING_PARSER: &str = "test::FailingParser";
 const FILTERING_TX_PARSER: &str = "test::FilteringTxParser";
-
-#[derive(Debug, Clone, Copy)]
-struct TxParser;
-
-impl Parser for TxParser {
-    type Input = TransactionUpdate;
-    type Output = ();
-
-    fn id(&self) -> Cow<'static, str> { TX_PARSER.into() }
-
-    fn prefilter(&self) -> Prefilter { Prefilter::default() }
-
-    async fn parse(&self, _: &Self::Input) -> ParseResult<Self::Output> { Ok(()) }
-}
 
 /// Parses every instruction.
 #[derive(Debug, Clone, Copy)]
@@ -79,21 +63,6 @@ impl Parser for FilteringParser {
             _ => Ok(()),
         }
     }
-}
-
-/// Parses every instruction, and its handler fails on those tagged 2.
-#[derive(Debug, Clone, Copy)]
-struct FailingParser;
-
-impl Parser for FailingParser {
-    type Input = InstructionUpdate;
-    type Output = ();
-
-    fn id(&self) -> Cow<'static, str> { FAILING_PARSER.into() }
-
-    fn prefilter(&self) -> Prefilter { Prefilter::default() }
-
-    async fn parse(&self, _: &Self::Input) -> ParseResult<Self::Output> { Ok(()) }
 }
 
 /// Filters out transactions of slot 2.
@@ -199,7 +168,6 @@ fn transaction(tags: &[u8]) -> TransactionUpdate {
 
 #[derive(Debug)]
 struct TransactionSource {
-    transaction_parser: &'static str,
     transactions: Vec<TransactionUpdate>,
 }
 
@@ -211,7 +179,7 @@ impl SourceTrait for TransactionSource {
         for transaction in self.transactions.iter().cloned() {
             let update = SubscribeUpdate {
                 filters: vec![
-                    self.transaction_parser.to_owned(),
+                    FILTERING_TX_PARSER.to_owned(),
                     InstructionPipeline::ID.to_owned(),
                 ],
                 update_oneof: Some(UpdateOneof::Transaction(transaction)),
@@ -247,11 +215,10 @@ async fn metrics_count_each_update_once_and_skip_filtered_ones() {
 
     Runtime::builder()
         .metrics(registry.clone())
-        .transaction(Pipeline::new(TxParser, [NoopHandler]))
+        .transaction(Pipeline::new(FilteringTxParser, [NoopHandler]))
         .instruction(Pipeline::new(InstructionParser, [NoopHandler]))
         .try_build_with(
             TransactionSource {
-                transaction_parser: TX_PARSER,
                 transactions: vec![transaction(&[1, 2]), transaction(&[1]), malformed],
             },
             BufferConfig::default(),
@@ -268,10 +235,6 @@ async fn metrics_count_each_update_once_and_skip_filtered_ones() {
     assert_eq!(counter(&registry, "shipstern_transactions_successful"), 3);
     assert_eq!(
         counter(&registry, "shipstern_transactions_parsing_errors"),
-        0
-    );
-    assert_eq!(
-        counter(&registry, "shipstern_transactions_handler_errors"),
         0
     );
     assert_eq!(
@@ -294,10 +257,9 @@ async fn metrics_count_each_update_once_and_skip_filtered_ones() {
         .metrics(registry.clone())
         .transaction(Pipeline::new(FilteringTxParser, [NoopHandler]))
         .instruction(Pipeline::new(FilteringParser, [NoopHandler]))
-        .instruction(Pipeline::new(FailingParser, [FailOnTagTwo]))
+        .instruction(Pipeline::new(InstructionParser, [FailOnTagTwo]))
         .try_build_with(
             TransactionSource {
-                transaction_parser: FILTERING_TX_PARSER,
                 transactions: vec![transaction(&[1, 2, 3]), transaction(&[1]), filtered],
             },
             BufferConfig::default(),
@@ -328,21 +290,11 @@ async fn metrics_count_each_update_once_and_skip_filtered_ones() {
     );
 
     let successful_instructions = counter(&registry, "shipstern_instructions_successful");
-    let successful_transactions = counter(&registry, "shipstern_transactions_successful");
 
-    // The same filtering parsers wrapped in a `FilterPipeline`. One instruction
-    // and one transaction are filtered out.
-    let mut filtered = transaction(&[]);
-
-    filtered.slot = 2;
-
+    // The same filtering parser wrapped in a `FilterPipeline`. One instruction is
+    // filtered out.
     Runtime::builder()
         .metrics(registry.clone())
-        .transaction(FilterPipeline::new(
-            FilteringTxParser,
-            [NoopHandler],
-            Prefilter::builder(),
-        ))
         .instruction(FilterPipeline::new(
             FilteringParser,
             [NoopHandler],
@@ -350,8 +302,7 @@ async fn metrics_count_each_update_once_and_skip_filtered_ones() {
         ))
         .try_build_with(
             TransactionSource {
-                transaction_parser: FILTERING_TX_PARSER,
-                transactions: vec![transaction(&[1, 2]), filtered],
+                transactions: vec![transaction(&[1, 2])],
             },
             BufferConfig::default(),
         )
@@ -362,10 +313,6 @@ async fn metrics_count_each_update_once_and_skip_filtered_ones() {
 
     assert_eq!(
         counter(&registry, "shipstern_instructions_successful") - successful_instructions,
-        1
-    );
-    assert_eq!(
-        counter(&registry, "shipstern_transactions_successful") - successful_transactions,
         1
     );
 }

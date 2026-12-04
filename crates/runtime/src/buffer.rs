@@ -114,8 +114,8 @@ async fn run_job(pipelines: &PipelineSets, job: Job) {
                 update_type,
             );
 
-            // Instructions are counted one by one inside the pipeline. Counting
-            // its result here would add a second transaction success.
+            // The pipeline counts each instruction itself. `Unknown` keeps its
+            // result out of the shipstern_transactions_* metrics.
             let instruction_fut = pipelines.instruction.get_handlers(&filters).run(
                 span,
                 &t,
