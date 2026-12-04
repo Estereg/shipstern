@@ -164,15 +164,7 @@ fn build_instruction_messages(ix: &InstructionNode, ir: &mut SchemaIr) {
         TypeKindIr::Helper,
     );
 
-    // Skip the args wrapper when it shares a top-level DefinedType's name: the
-    // schema keeps the flat type, so the wrapper would nest one layer too deep.
-    // Fields fall back to `super::`, and a `pub use` keeps old paths working.
-    let collides_with_defined_type = ir
-        .types
-        .iter()
-        .any(|t| t.name == args_name && t.kind == TypeKindIr::DefinedType);
-
-    if !collides_with_defined_type {
+    if !args_are_the_defined_type(&args_name, &arg_fields, ir) {
         ir.types.push(TypeIr {
             name: args_name.clone(),
             fields: arg_fields,
@@ -198,6 +190,28 @@ fn build_instruction_messages(ix: &InstructionNode, ir: &mut SchemaIr) {
         ],
         kind: TypeKindIr::Instruction,
     });
+}
+
+///
+/// Whether an instruction's arguments are exactly one value of the top-level defined
+/// type named `<IxName>Args`, as in `swap(args: SwapArgs)`.
+///
+/// Only then is the wrapper the same bytes as the defined type, so it is skipped: the
+/// schema keeps the flat type and the renderer re-exports it as `instruction::<IxName>Args`.
+/// Any other argument list keeps its own wrapper, whose fields name the defined type
+/// through `super::`.
+///
+fn args_are_the_defined_type(args_name: &str, arg_fields: &[FieldIr], ir: &SchemaIr) -> bool {
+    let [only] = arg_fields else {
+        return false;
+    };
+
+    only.label == LabelIr::Singular
+        && only.field_type == FieldTypeIr::Message(args_name.to_string())
+        && ir
+            .types
+            .iter()
+            .any(|t| t.name == args_name && t.kind == TypeKindIr::DefinedType)
 }
 
 ///

@@ -532,15 +532,15 @@ mod expansion_tests {
         );
     }
 
-    /// The parsers read only the first discriminator, so a width mismatch in a later
-    /// one never reaches a parser arm and must not reject the IDL.
+    /// The parsers check every discriminator, so a width mismatch in a later one makes
+    /// the instruction unmatchable and must reject the IDL at expansion time.
     #[test]
-    fn later_discriminator_width_mismatch_still_expands() {
+    fn later_discriminator_width_mismatch_fails_expansion() {
         let tokens = expand("later_discriminator_width_mismatch.json", false);
 
         assert!(
-            !tokens.contains("compile_error"),
-            "unexpected compile_error: {tokens}",
+            tokens.contains("compile_error") && tokens.contains("laterMismatchIx"),
+            "expected compile_error naming laterMismatchIx, got: {tokens}",
         );
     }
 
@@ -549,6 +549,7 @@ mod expansion_tests {
     fn only_designed_invalid_fixtures_fail_expansion() {
         let designed = [
             "colliding_envelope.json",
+            "later_discriminator_width_mismatch.json",
             "mismatched_payload_offsets.json",
             "malformed_envelope_discriminator.json",
         ];
@@ -965,7 +966,9 @@ mod field_presence_tests {
 
 #[cfg(test)]
 mod discriminator_injectivity_tests {
-    use crate::render::instruction_parser::{extract_ix_discriminator_key, DiscriminatorKey};
+    use crate::render::instruction_parser::{
+        extract_ix_discriminator_keys, same_discriminator_keys, DiscriminatorKey,
+    };
 
     /// A value its type cannot hold fails the build instead of dropping the arm.
     #[test]
@@ -1016,19 +1019,22 @@ mod discriminator_injectivity_tests {
         cross_offset: Vec<String>,
     }
 
-    fn analyse(keys: &[(String, DiscriminatorKey)]) -> Aliasing {
+    fn analyse(keys: &[(String, Vec<DiscriminatorKey>)]) -> Aliasing {
         let mut same_key = 0;
         let mut cross_offset = Vec::new();
 
         for (i, (left_name, left)) in keys.iter().enumerate() {
             for (right_name, right) in &keys[i + 1..] {
-                if left == right {
+                if same_discriminator_keys(left, right) {
                     same_key += 1;
 
                     continue;
                 }
 
-                if jointly_satisfiable(left, right) {
+                if left
+                    .iter()
+                    .all(|l| right.iter().all(|r| jointly_satisfiable(l, r)))
+                {
                     cross_offset.push(format!("{left_name} ~ {right_name}"));
                 }
             }
@@ -1045,10 +1051,10 @@ mod discriminator_injectivity_tests {
     /// are disambiguated by account count; unequal keys are tried in emission order,
     /// so an overlap there would be decided by order, not by the IDL.
     ///
-    /// One fixture from `tests/idls`, with the discriminator key of each instruction.
+    /// One fixture from `tests/idls`, with the discriminator keys of each instruction.
     struct Fixture {
         name: String,
-        keys: Vec<(String, DiscriminatorKey)>,
+        keys: Vec<(String, Vec<DiscriminatorKey>)>,
     }
 
     ///
@@ -1080,12 +1086,12 @@ mod discriminator_injectivity_tests {
                 },
             };
 
-            let keys: Vec<(String, DiscriminatorKey)> = root
+            let keys: Vec<(String, Vec<DiscriminatorKey>)> = root
                 .program
                 .instructions
                 .iter()
                 .filter_map(|ix| {
-                    extract_ix_discriminator_key(ix).map(|key| (ix.name.to_string(), key))
+                    extract_ix_discriminator_keys(ix).map(|keys| (ix.name.to_string(), keys))
                 })
                 .collect();
 

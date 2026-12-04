@@ -4,8 +4,8 @@ use codama_nodes::{
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
-/// A key that identifies a discriminator for collision detection.
-/// Instructions with the same key will match the same discriminator check.
+/// One discriminator as the check the parser runs. An instruction or event matches when
+/// every one of its keys does, so two entries collide only when all their keys are equal.
 #[derive(PartialEq, Eq, Clone)]
 pub(crate) enum DiscriminatorKey {
     Field { offset: usize, bytes: Vec<u8> },
@@ -79,12 +79,20 @@ pub(crate) fn try_number_discriminator_bytes(ty: &TypeNode, value: u64) -> Resul
     Ok(bytes)
 }
 
-/// Offset and bytes of a discriminator that is a byte prefix; `None` for a size
-/// discriminator or one the parser cannot match.
+/// A discriminator that is a run of fixed bytes at an offset.
+struct PrefixDiscriminator {
+    offset: usize,
+    bytes: Vec<u8>,
+    /// Whether the decoded struct starts behind these bytes. A constant always sits in
+    /// front of the struct. A field does unless the struct declares it.
+    stripped: bool,
+}
+
+/// `None` for a size discriminator or one the parser cannot match.
 fn prefix_discriminator(
     discriminator: &DiscriminatorNode,
     resolve_field: impl Fn(&CamelCaseString) -> Option<ResolvedFieldDiscriminator>,
-) -> Option<(usize, Vec<u8>)> {
+) -> Option<PrefixDiscriminator> {
     match discriminator {
         DiscriminatorNode::Constant(cn) => {
             let bytes = match cn.constant.value.as_ref() {
@@ -99,7 +107,11 @@ fn prefix_discriminator(
                 _ => return None,
             };
 
-            Some((crate::utils::as_index(cn.offset), bytes))
+            Some(PrefixDiscriminator {
+                offset: crate::utils::as_index(cn.offset),
+                bytes,
+                stripped: true,
+            })
         },
 
         // Anchor's 8-byte sighash or a Shank number, both a byte prefix.
@@ -115,7 +127,11 @@ fn prefix_discriminator(
                 _ => return None,
             }
 
-            Some((crate::utils::as_index(node.offset), bytes))
+            Some(PrefixDiscriminator {
+                offset: crate::utils::as_index(node.offset),
+                bytes,
+                stripped: resolved.stripped,
+            })
         },
 
         DiscriminatorNode::Size(_) => None,
@@ -125,6 +141,8 @@ fn prefix_discriminator(
 struct ResolvedFieldDiscriminator {
     r#type: TypeNode,
     bytes: Option<Vec<u8>>,
+    /// Whether the field is left out of the decoded struct, so the payload starts behind it.
+    stripped: bool,
 }
 
 fn resolve_ix_field(
@@ -150,6 +168,10 @@ fn resolve_ix_field(
     Some(ResolvedFieldDiscriminator {
         r#type: (*field.r#type).clone(),
         bytes,
+        stripped: crate::intermediate_representation::helpers::carrier_is_stripped(
+            &ix.arguments,
+            name,
+        ),
     })
 }
 
@@ -169,27 +191,33 @@ fn resolve_event_field(
     Some(ResolvedFieldDiscriminator {
         r#type: (*field.r#type).clone(),
         bytes,
+        stripped: crate::intermediate_representation::helpers::carrier_is_stripped(
+            &struct_node.fields,
+            name,
+        ),
     })
 }
 
-/// The declared width and default length of the first discriminator when it is a
-/// field whose parser arm can never match, for expansion-time rejection. The parser
-/// reads only the first discriminator, so later ones are never checked.
+/// The declared width and default length of the first field discriminator whose check
+/// can never match, for expansion-time rejection. The parser checks every discriminator,
+/// so one dead field makes the whole entry unmatchable.
 fn dead_width(
     discriminators: &[DiscriminatorNode],
     resolve_field: impl Fn(&CamelCaseString) -> Option<ResolvedFieldDiscriminator>,
 ) -> Option<(usize, usize)> {
-    let Some(DiscriminatorNode::Field(node)) = discriminators.first() else {
-        return None;
-    };
+    discriminators.iter().find_map(|discriminator| {
+        let DiscriminatorNode::Field(node) = discriminator else {
+            return None;
+        };
 
-    let resolved = resolve_field(&node.name)?;
-    let bytes = resolved.bytes?;
-    let TypeNode::FixedSize(fixed) = resolved.r#type else {
-        return None;
-    };
+        let resolved = resolve_field(&node.name)?;
+        let bytes = resolved.bytes?;
+        let TypeNode::FixedSize(fixed) = resolved.r#type else {
+            return None;
+        };
 
-    crate::utils::width_mismatch(fixed.size, &bytes).then_some((fixed.size, bytes.len()))
+        crate::utils::width_mismatch(fixed.size, &bytes).then_some((fixed.size, bytes.len()))
+    })
 }
 
 pub(crate) fn dead_width_discriminator(
@@ -215,11 +243,16 @@ pub(crate) fn dead_width_event_discriminator(
     })
 }
 
-/// Extract a discriminator key for an instruction (collision detection).
-pub(crate) fn extract_ix_discriminator_key(
+/// The keys of every discriminator of an instruction, in IDL order (collision detection).
+pub(crate) fn extract_ix_discriminator_keys(
     ix: &codama_nodes::InstructionNode,
-) -> Option<DiscriminatorKey> {
-    extract_discriminator_key(&ix.discriminators, |name| resolve_ix_field(ix, name))
+) -> Option<Vec<DiscriminatorKey>> {
+    extract_discriminator_keys(&ix.discriminators, |name| resolve_ix_field(ix, name))
+}
+
+/// Whether two entries run the same checks, whatever order the IDL lists them in.
+pub(crate) fn same_discriminator_keys(a: &[DiscriminatorKey], b: &[DiscriminatorKey]) -> bool {
+    a.len() == b.len() && a.iter().all(|key| b.contains(key))
 }
 
 ///
@@ -271,16 +304,16 @@ fn rebased_event_discriminators(
     Some(rebased)
 }
 
-/// Extract a discriminator key for an event (collision detection).
-pub(crate) fn extract_event_discriminator_key(
+/// The keys of every discriminator of an event (collision detection).
+pub(crate) fn extract_event_discriminator_keys(
     ev: &codama_nodes::EventNode,
     envelope: Option<&crate::parse::CpiEventEnvelope>,
-) -> Option<DiscriminatorKey> {
+) -> Option<Vec<DiscriminatorKey>> {
     let rebased = rebased_event_discriminators(ev, envelope);
 
     let discriminators = rebased.as_deref().unwrap_or(&ev.discriminators);
 
-    extract_discriminator_key(discriminators, |name| resolve_event_field(ev, name))
+    extract_discriminator_keys(discriminators, |name| resolve_event_field(ev, name))
 }
 
 /// Extract discriminator info for an instruction (match arm + args deserialization).
@@ -299,14 +332,8 @@ pub(crate) fn extract_ix_discriminator_info(
     )
 }
 
-///
-/// Extract discriminator info for an event (match arm + args deserialization).
-///
-/// A rebased chain of two or more discriminators is combined with `&&` and the
-/// payload read after the last one. A single discriminator delegates to the
-/// same code the pre-chain path ran, so IDLs declaring no envelope are
-/// behaviourally unchanged; generated tokens are not diffed.
-///
+/// Extract discriminator info for an event (match arm + args deserialization), from
+/// its rebased discriminators when it declares an envelope.
 pub(crate) fn extract_event_discriminator_info(
     ev: &codama_nodes::EventNode,
     args_ident: &syn::Ident,
@@ -314,65 +341,40 @@ pub(crate) fn extract_event_discriminator_info(
     mod_ident: &syn::Ident,
     envelope: Option<&crate::parse::CpiEventEnvelope>,
 ) -> Option<DiscriminatorInfo> {
-    let Some(rebased) = rebased_event_discriminators(ev, envelope) else {
-        return extract_discriminator_info(
-            &ev.discriminators,
-            args_ident,
-            has_args,
-            mod_ident,
-            |name| resolve_event_field(ev, name),
-        );
-    };
+    let rebased = rebased_event_discriminators(ev, envelope);
 
-    let (last, leading) = rebased.split_last()?;
+    let discriminators = rebased.as_deref().unwrap_or(&ev.discriminators);
 
-    // Args start after the last discriminator, so only that one contributes the
-    // payload expression; the rest contribute checks alone.
-    let tail = extract_discriminator_info(
-        std::slice::from_ref(last),
-        args_ident,
-        has_args,
-        mod_ident,
-        |name| resolve_event_field(ev, name),
-    )?;
-
-    let mut checks = Vec::with_capacity(rebased.len());
-
-    for discriminator in leading {
-        let info = extract_discriminator_info(
-            std::slice::from_ref(discriminator),
-            args_ident,
-            false,
-            mod_ident,
-            |name| resolve_event_field(ev, name),
-        )?;
-
-        checks.push(info.check);
-    }
-
-    checks.push(tail.check);
-
-    Some(DiscriminatorInfo {
-        args_expr: tail.args_expr,
-        check: quote! { #((#checks))&&* },
+    extract_discriminator_info(discriminators, args_ident, has_args, mod_ident, |name| {
+        resolve_event_field(ev, name)
     })
 }
 
-fn extract_discriminator_key(
+/// `None` when there is no discriminator or the parser cannot match one of them, so
+/// the entry gets no arm.
+fn extract_discriminator_keys(
     discriminators: &[DiscriminatorNode],
     resolve_field: impl Fn(&CamelCaseString) -> Option<ResolvedFieldDiscriminator>,
-) -> Option<DiscriminatorKey> {
-    let discriminator = discriminators.first()?;
-
-    if let DiscriminatorNode::Size(sn) = discriminator {
-        return Some(DiscriminatorKey::Size {
-            size: crate::utils::as_index(sn.size),
-        });
+) -> Option<Vec<DiscriminatorKey>> {
+    if discriminators.is_empty() {
+        return None;
     }
 
-    let (offset, bytes) = prefix_discriminator(discriminator, resolve_field)?;
+    discriminators
+        .iter()
+        .map(|discriminator| {
+            if let DiscriminatorNode::Size(sn) = discriminator {
+                return Some(DiscriminatorKey::Size {
+                    size: crate::utils::as_index(sn.size),
+                });
+            }
 
-    Some(DiscriminatorKey::Field { offset, bytes })
+            let PrefixDiscriminator { offset, bytes, .. } =
+                prefix_discriminator(discriminator, &resolve_field)?;
+
+            Some(DiscriminatorKey::Field { offset, bytes })
+        })
+        .collect()
 }
 
 /// Information extracted from a discriminator that's needed by both the match arm and helper fn.
@@ -384,6 +386,70 @@ pub(crate) struct DiscriminatorInfo {
     pub(crate) check: TokenStream,
 }
 
+///
+/// One check per discriminator, and the offset the struct is decoded from: the end of
+/// the furthest discriminator that sits in front of it. `None` as the offset means no
+/// discriminator does, so the struct starts with the data.
+///
+/// Example output for `[field 1a @0, field 05 @1]`, both omitted from the struct:
+///
+/// ```rust, ignore
+/// // checks: data[0..1] == [0x1a], data[1..2] == [0x05]
+/// // start:  Some(2)
+/// ```
+///
+/// `None` when there is no discriminator or the parser cannot match one of them.
+///
+fn discriminator_checks(
+    discriminators: &[DiscriminatorNode],
+    resolve_field: impl Fn(&CamelCaseString) -> Option<ResolvedFieldDiscriminator>,
+) -> Option<(Vec<TokenStream>, Option<usize>)> {
+    if discriminators.is_empty() {
+        return None;
+    }
+
+    let mut checks = Vec::with_capacity(discriminators.len());
+    let mut payload_start: Option<usize> = None;
+
+    for discriminator in discriminators {
+        // Discriminator by total size only
+        if let DiscriminatorNode::Size(sn) = discriminator {
+            let size = crate::utils::unsuffixed(sn.size);
+
+            checks.push(quote! {
+                data.len() == #size
+            });
+
+            continue;
+        }
+
+        let PrefixDiscriminator {
+            offset: offset_at,
+            bytes,
+            stripped,
+        } = prefix_discriminator(discriminator, &resolve_field)?;
+
+        let end_at = offset_at + bytes.len();
+
+        let offset = crate::utils::unsuffixed(offset_at as u64);
+        let end = crate::utils::unsuffixed(end_at as u64);
+
+        checks.push(quote! {
+            if let Some(slice) = data.get(#offset..#end) {
+                slice == &[#(#bytes),*]
+            } else {
+                false
+            }
+        });
+
+        if stripped {
+            payload_start = Some(payload_start.map_or(end_at, |start| start.max(end_at)));
+        }
+    }
+
+    Some((checks, payload_start))
+}
+
 fn extract_discriminator_info(
     discriminators: &[DiscriminatorNode],
     args_ident: &syn::Ident,
@@ -391,41 +457,21 @@ fn extract_discriminator_info(
     mod_ident: &syn::Ident,
     resolve_field: impl Fn(&CamelCaseString) -> Option<ResolvedFieldDiscriminator>,
 ) -> Option<DiscriminatorInfo> {
-    let discriminator = discriminators.first()?;
+    let (mut checks, payload_start) = discriminator_checks(discriminators, resolve_field)?;
 
-    // Discriminator by total size only
-    if let DiscriminatorNode::Size(sn) = discriminator {
-        let size = crate::utils::unsuffixed(sn.size);
+    let payload = match payload_start {
+        Some(start) => {
+            let start = crate::utils::unsuffixed(start as u64);
 
-        let args_expr = if has_args {
-            Some(quote! {
-                {
-                    let mut slice: &[u8] = data;
-
-                    <#mod_ident::#args_ident as ::borsh::BorshDeserialize>::deserialize_reader(&mut slice)
-                        .map_err(|e| ParseError::Other(e.into()))?
-                }
-            })
-        } else {
-            None
-        };
-
-        let check = quote! {
-            data.len() == #size
-        };
-
-        return Some(DiscriminatorInfo { args_expr, check });
-    }
-
-    let (offset_at, discriminator_bytes) = prefix_discriminator(discriminator, resolve_field)?;
-
-    let offset = crate::utils::unsuffixed(offset_at as u64);
-    let end = crate::utils::unsuffixed((offset_at + discriminator_bytes.len()) as u64);
+            quote! { data.get(#start..).ok_or(ParseError::from("Missing args bytes"))? }
+        },
+        None => quote! { data },
+    };
 
     let args_expr = has_args.then(|| {
         quote! {
             {
-                let mut slice: &[u8] = data.get(#end..).ok_or(ParseError::from("Missing args bytes"))?;
+                let mut slice: &[u8] = #payload;
 
                 <#mod_ident::#args_ident as ::borsh::BorshDeserialize>::deserialize_reader(&mut slice)
                     .map_err(|e| ParseError::Other(e.into()))?
@@ -433,12 +479,10 @@ fn extract_discriminator_info(
         }
     });
 
-    let check = quote! {
-        if let Some(slice) = data.get(#offset..#end) {
-            slice == &[#(#discriminator_bytes),*]
-        } else {
-            false
-        }
+    let check = if checks.len() == 1 {
+        checks.remove(0)
+    } else {
+        quote! { #(({ #checks }))&&* }
     };
 
     Some(DiscriminatorInfo { args_expr, check })
@@ -615,9 +659,11 @@ fn single_instruction_helper_fn(
             #remaining_accounts_field
         }
     };
-    let args_field = info.args_expr.map(|expr| {
-        quote! { args: #expr, }
-    });
+    let args_field = match info.args_expr {
+        Some(expr) => quote! { args: #expr, },
+        // No arguments: the variant still declares `args`, so give it the empty struct.
+        None => quote! { args: instruction::#args_ident {}, },
+    };
 
     Some(quote! {
         pub fn #fn_ident(
@@ -676,7 +722,7 @@ fn single_instruction_match_arm(
 }
 
 ///
-/// Generate a match arm for a group of instructions sharing the same discriminator.
+/// Generate a match arm for a group of instructions sharing every discriminator.
 ///
 /// Disambiguates by account count: instructions with unique account counts are resolved
 /// automatically (highest count first). Instructions sharing both discriminator and account
@@ -804,7 +850,11 @@ pub fn instruction_parser(
     let disc_consts: Vec<TokenStream> = instructions
         .iter()
         .filter_map(|ix| {
-            let (bytes, offset) = extract_ix_discriminator_key(ix)?.to_bytes_offset()?;
+            // The first discriminator only: with several, these bytes are one of the
+            // checks, which still makes them a valid memcmp predicate.
+            let (bytes, offset) = extract_ix_discriminator_keys(ix)?
+                .first()?
+                .to_bytes_offset()?;
 
             if bytes.is_empty() {
                 return None;
@@ -857,14 +907,17 @@ pub fn instruction_parser(
 
     // 2. Group instructions by discriminator for collision detection,
     //    then generate match arms per group.
-    let mut groups: Vec<(DiscriminatorKey, Vec<&codama_nodes::InstructionNode>)> = Vec::new();
+    let mut groups: Vec<(Vec<DiscriminatorKey>, Vec<&codama_nodes::InstructionNode>)> = Vec::new();
 
     for ix in instructions {
-        if let Some(key) = extract_ix_discriminator_key(ix) {
-            if let Some(group) = groups.iter_mut().find(|(k, _)| k == &key) {
+        if let Some(keys) = extract_ix_discriminator_keys(ix) {
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|(k, _)| same_discriminator_keys(k, &keys))
+            {
                 group.1.push(ix);
             } else {
-                groups.push((key, vec![ix]));
+                groups.push((keys, vec![ix]));
             }
         }
     }

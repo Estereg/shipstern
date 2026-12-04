@@ -392,35 +392,37 @@ pub fn envelope_instruction_collision(
     instructions: &[codama_nodes::InstructionNode],
 ) -> Option<String> {
     for instruction in instructions {
-        let Some(key) =
-            crate::render::instruction_parser::extract_ix_discriminator_key(instruction)
+        let Some(keys) =
+            crate::render::instruction_parser::extract_ix_discriminator_keys(instruction)
         else {
             continue;
         };
 
-        let Some((bytes, offset)) = key.to_bytes_offset() else {
-            continue;
-        };
+        for key in keys {
+            let Some((bytes, offset)) = key.to_bytes_offset() else {
+                continue;
+            };
 
-        if offset != 0 || bytes.is_empty() {
-            continue;
+            if offset != 0 || bytes.is_empty() {
+                continue;
+            }
+
+            let shared = bytes.len().min(discriminator.len());
+
+            if bytes[..shared] != discriminator[..shared] {
+                continue;
+            }
+
+            return Some(format!(
+                "CPI event envelope {} collides with instruction `{}` (discriminator {} at offset \
+                 0); the generated parser filters every instruction whose data starts with the \
+                 envelope tag, so `{}` would never parse",
+                hex::encode(discriminator),
+                *instruction.name,
+                hex::encode(&bytes),
+                *instruction.name,
+            ));
         }
-
-        let shared = bytes.len().min(discriminator.len());
-
-        if bytes[..shared] != discriminator[..shared] {
-            continue;
-        }
-
-        return Some(format!(
-            "CPI event envelope {} collides with instruction `{}` (discriminator {} at offset 0); \
-             the generated parser filters every instruction whose data starts with the envelope \
-             tag, so `{}` would never parse",
-            hex::encode(discriminator),
-            *instruction.name,
-            hex::encode(&bytes),
-            *instruction.name,
-        ));
     }
 
     None

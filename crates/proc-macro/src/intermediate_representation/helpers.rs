@@ -183,6 +183,20 @@ fn discriminator_prefix_len(
     carrier_fields.max(by_bytes)
 }
 
+/// Whether a field discriminator's carrier field is omitted from the decoded struct,
+/// so the parser must strip its bytes before deserializing the struct.
+pub(crate) fn carrier_is_stripped(
+    fields: &[impl FieldLikeNode],
+    name: &codama_nodes::CamelCaseString,
+) -> bool {
+    fields
+        .iter()
+        .find(|field| field.name() == name)
+        .is_some_and(|field| {
+            field.default_value_strategy() == Some(codama_nodes::DefaultValueStrategy::Omitted)
+        })
+}
+
 /// Materialize a Codama type whenever its protobuf form needs a named message,
 /// recursing through arrays, maps, sets, tuples and options. Deeper wrappers get
 /// suffixes so a name is never reused at another depth.

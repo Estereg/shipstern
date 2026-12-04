@@ -225,6 +225,39 @@ fn expand_message(item: &mut ItemStruct) -> syn::Result<TokenStream> {
 /// }
 /// ```
 ///
+/// The variant tags must be the ones the parent message lists in its
+/// `#[hint(oneof = "...", tags = "...")]`. When the oneof does not own tag 1, because the
+/// message has other fields before it, set the tag with `#[hint(tag = N)]`. The variants
+/// after it count on from `N`.
+///
+/// Input:
+/// ```rust, ignore
+/// #[shipstern]
+/// struct FeeType {
+///     pub kind: i32,
+///     #[hint(oneof = "Value", tags = "2, 3")]
+///     pub value: Option<Value>,
+/// }
+///
+/// #[shipstern(oneof)]
+/// enum Value {
+///     #[hint(tag = 2)]
+///     Fee(Fee),
+///     ReferralBps(u32),
+/// }
+/// ```
+///
+/// Output (with `proto` feature):
+/// ```rust, ignore
+/// #[derive(::prost::Oneof)]
+/// enum Value {
+///     #[prost(message, tag = 2)]
+///     Fee(Fee),
+///     #[prost(uint32, tag = 3)]
+///     ReferralBps(u32),
+/// }
+/// ```
+///
 /// Output (without `proto` feature):
 /// ```rust, ignore
 /// #[derive(Debug)]
@@ -236,7 +269,17 @@ fn expand_message(item: &mut ItemStruct) -> syn::Result<TokenStream> {
 /// ```
 ///
 fn expand_oneof(item: &mut ItemEnum) -> syn::Result<TokenStream> {
-    for (tag, variant) in (1_u32..).zip(&mut item.variants) {
+    let mut next_tag = 1_u32;
+
+    for variant in &mut item.variants {
+        // Always consume #[hint(...)] to prevent unknown-attribute errors
+        if let Some(explicit_tag) = take_variant_tag(&mut variant.attrs)? {
+            next_tag = explicit_tag;
+        }
+
+        let tag = next_tag;
+        next_tag += 1;
+
         let Fields::Unnamed(ref unnamed) = variant.fields else {
             return Err(syn::Error::new_spanned(
                 variant,
@@ -572,6 +615,44 @@ fn take_proto_attr(attrs: &mut Vec<Attribute>) -> syn::Result<Option<TokenStream
             "expected #[hint(...)] with arguments",
         )),
     }
+}
+
+/// Extract and remove a `#[hint(tag = N)]` attribute from a oneof variant, returning `N`.
+fn take_variant_tag(attrs: &mut Vec<Attribute>) -> syn::Result<Option<u32>> {
+    let Some(tokens) = take_proto_attr(attrs)? else {
+        return Ok(None);
+    };
+
+    let hint: syn::MetaNameValue = syn::parse2(tokens)?;
+
+    if !hint.path.is_ident("tag") {
+        return Err(syn::Error::new_spanned(
+            &hint.path,
+            "oneof variants only support #[hint(tag = N)]",
+        ));
+    }
+
+    let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Int(tag),
+        ..
+    }) = &hint.value
+    else {
+        return Err(syn::Error::new_spanned(
+            &hint.value,
+            "expected an integer tag, as in #[hint(tag = 2)]",
+        ));
+    };
+
+    let tag: u32 = tag.base10_parse()?;
+
+    if tag == 0 {
+        return Err(syn::Error::new_spanned(
+            &hint.value,
+            "protobuf tags start at 1",
+        ));
+    }
+
+    Ok(Some(tag))
 }
 
 fn parse_attr(tokens: TokenStream) -> Attribute { syn::parse_quote!(#tokens) }

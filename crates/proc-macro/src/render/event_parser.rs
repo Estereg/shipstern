@@ -39,17 +39,21 @@ pub fn event_parser(
 
     // Discriminator match arms
     let mut groups: Vec<(
-        super::instruction_parser::DiscriminatorKey,
+        Vec<super::instruction_parser::DiscriminatorKey>,
         Vec<EnvelopedEvent<'_>>,
     )> = Vec::new();
 
     for (ev, envelope) in events.iter().zip(&event_envelopes) {
-        if let Some(key) = super::instruction_parser::extract_event_discriminator_key(ev, *envelope)
+        if let Some(keys) =
+            super::instruction_parser::extract_event_discriminator_keys(ev, *envelope)
         {
-            if let Some(group) = groups.iter_mut().find(|(k, _)| k == &key) {
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|(k, _)| super::instruction_parser::same_discriminator_keys(k, &keys))
+            {
                 group.1.push((ev, *envelope));
             } else {
-                groups.push((key, vec![(ev, *envelope)]));
+                groups.push((keys, vec![(ev, *envelope)]));
             }
         }
     }
@@ -153,7 +157,7 @@ pub fn event_parser(
 fn generate_program_event_output(has_instructions: bool) -> TokenStream {
     let instruction_field = if has_instructions {
         quote! {
-            /// Parsed instruction (None if this was a CPI event or filtered).
+            /// Parsed instruction. `InstructionParser` always sets it.
             pub instruction: Option<Instructions>,
         }
     } else {
