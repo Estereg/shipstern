@@ -224,6 +224,13 @@ pub(crate) fn transaction_matches(filter: &TransactionPrefilter, txn: &Transacti
         return false;
     }
 
+    if let Some(failed) = filter.failed
+        && let Some(meta) = info.meta.as_ref()
+        && meta.err.is_some() != failed
+    {
+        return false;
+    }
+
     // Token-balance owners can also match the account sets, and the client cannot see them.
     if filter.token_accounts.is_some() {
         return true;

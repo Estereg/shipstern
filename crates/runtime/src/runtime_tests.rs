@@ -1563,19 +1563,23 @@ async fn edge_zero_jobs_does_not_deadlock() {
 
 static STOP_INFLIGHT_STARTED: AtomicUsize = AtomicUsize::new(0);
 static STOP_INFLIGHT_FINISHED: AtomicUsize = AtomicUsize::new(0);
+static SOURCE_ERROR_INFLIGHT_STARTED: AtomicUsize = AtomicUsize::new(0);
+static SOURCE_ERROR_INFLIGHT_FINISHED: AtomicUsize = AtomicUsize::new(0);
 
 /// Counts entry and completion separately, so a cancelled handler is
 /// distinguishable from a completed one.
 #[derive(Debug, Clone, Copy)]
 struct StartFinishHandler {
     sleep: Duration,
+    started: &'static AtomicUsize,
+    finished: &'static AtomicUsize,
 }
 
 impl Handler<SlotUpdate, SlotUpdate> for StartFinishHandler {
     async fn handle(&self, _: &SlotUpdate, _: &SlotUpdate) -> crate::HandlerResult<()> {
-        STOP_INFLIGHT_STARTED.fetch_add(1, Ordering::SeqCst);
+        self.started.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.sleep).await;
-        STOP_INFLIGHT_FINISHED.fetch_add(1, Ordering::SeqCst);
+        self.finished.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -1626,6 +1630,8 @@ async fn edge_stop_waits_for_in_flight_handlers() {
     let runtime = Runtime::builder()
         .slot(Pipeline::new(SlowSlotParser, [StartFinishHandler {
             sleep: HANDLER_SLEEP,
+            started: &STOP_INFLIGHT_STARTED,
+            finished: &STOP_INFLIGHT_FINISHED,
         }]))
         .try_build_with(MockStopWithInFlightSource::<N>, buffer)
         .unwrap();
@@ -1643,6 +1649,64 @@ async fn edge_stop_waits_for_in_flight_handlers() {
     assert_eq!(
         finished, started,
         "only {finished} of {started} handlers finished before shutdown returned"
+    );
+}
+
+/// Sends `N` updates, then reports that the stream ended while their handlers
+/// are still running.
+#[derive(Debug)]
+struct MockStreamEndWithInFlightSource<const N: u64>;
+
+#[async_trait]
+impl<const N: u64> SourceTrait for MockStreamEndWithInFlightSource<N> {
+    async fn connect(&self, ctx: SourceContext) -> Result<SourceExitStatus, Error> {
+        let SourceContext { tx, .. } = ctx;
+
+        for slot in 0..N {
+            let _ = tx.send(Ok(make_slot_update(slot))).await;
+        }
+
+        // Long enough for every handler to be parked in its sleep.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        Ok(SourceExitStatus::StreamEnded)
+    }
+}
+
+/// A source error ends the run, but must not cut off handlers that already
+/// started, as a signal doesn't.
+#[tokio::test]
+async fn edge_source_error_waits_for_in_flight_handlers() {
+    const N: u64 = 2;
+    const HANDLER_SLEEP: Duration = Duration::from_millis(60);
+
+    let buffer = BufferConfig {
+        jobs: Some(usize::try_from(N).unwrap()),
+        ..BufferConfig::default()
+    };
+
+    let runtime = Runtime::builder()
+        .slot(Pipeline::new(SlowSlotParser, [StartFinishHandler {
+            sleep: HANDLER_SLEEP,
+            started: &SOURCE_ERROR_INFLIGHT_STARTED,
+            finished: &SOURCE_ERROR_INFLIGHT_FINISHED,
+        }]))
+        .try_build_with(MockStreamEndWithInFlightSource::<N>, buffer)
+        .unwrap();
+
+    assert_server_hangup(runtime.try_run_async().await);
+
+    let started = SOURCE_ERROR_INFLIGHT_STARTED.load(Ordering::SeqCst);
+    let finished = SOURCE_ERROR_INFLIGHT_FINISHED.load(Ordering::SeqCst);
+
+    assert_eq!(
+        started,
+        usize::try_from(N).unwrap(),
+        "both handlers must have started before the source ended"
+    );
+    assert_eq!(
+        finished, started,
+        "only {finished} of {started} handlers finished before the error returned"
     );
 }
 

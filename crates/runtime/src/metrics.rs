@@ -11,14 +11,14 @@ use crate::handler::PipelineErrors;
 pub(crate) static SHIPSTERN_TRANSACTIONS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_transactions_received",
-        "Total transactions received",
+        "Total transaction updates received, counted once per update",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_TRANSACTIONS_SUCCESSFUL: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_transactions_successful",
-        "Total successfully processed transactions",
+        "Transaction pipeline runs that succeeded, counted once per matching pipeline",
     ))
     .unwrap()
 });
@@ -26,7 +26,7 @@ pub(crate) static SHIPSTERN_TRANSACTIONS_PARSING_ERRORS: LazyLock<IntCounter> =
     LazyLock::new(|| {
         IntCounter::with_opts(Opts::new(
             "shipstern_transactions_parsing_errors",
-            "Total parsing errors",
+            "Transaction pipeline runs whose parser failed, counted once per matching pipeline",
         ))
         .unwrap()
     });
@@ -34,7 +34,7 @@ pub(crate) static SHIPSTERN_TRANSACTIONS_HANDLER_ERRORS: LazyLock<IntCounter> =
     LazyLock::new(|| {
         IntCounter::with_opts(Opts::new(
             "shipstern_transactions_handler_errors",
-            "Total handler errors",
+            "Transaction pipeline runs whose handlers failed, counted once per matching pipeline",
         ))
         .unwrap()
     });
@@ -43,28 +43,28 @@ pub(crate) static SHIPSTERN_TRANSACTIONS_HANDLER_ERRORS: LazyLock<IntCounter> =
 pub(crate) static SHIPSTERN_ACCOUNTS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_accounts_received",
-        "Total accounts received",
+        "Total account updates received, counted once per update",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_ACCOUNTS_SUCCESSFUL: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_accounts_successful",
-        "Total successfully processed accounts",
+        "Account pipeline runs that succeeded, counted once per matching pipeline",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_ACCOUNTS_PARSING_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_accounts_parsing_errors",
-        "Total parsing errors",
+        "Account pipeline runs whose parser failed, counted once per matching pipeline",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_ACCOUNTS_HANDLER_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_accounts_handler_errors",
-        "Total handler errors",
+        "Account pipeline runs whose handlers failed, counted once per matching pipeline",
     ))
     .unwrap()
 });
@@ -73,14 +73,14 @@ pub(crate) static SHIPSTERN_ACCOUNTS_HANDLER_ERRORS: LazyLock<IntCounter> = Lazy
 pub(crate) static SHIPSTERN_BLOCK_METAS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_block_metas_received",
-        "Total block metas received",
+        "Total block meta updates received, counted once per update",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_BLOCK_METAS_SUCCESSFUL: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_block_metas_successful",
-        "Total successfully processed block metas",
+        "Block meta pipeline runs that succeeded, counted once per matching pipeline",
     ))
     .unwrap()
 });
@@ -88,7 +88,7 @@ pub(crate) static SHIPSTERN_BLOCK_METAS_PARSING_ERRORS: LazyLock<IntCounter> =
     LazyLock::new(|| {
         IntCounter::with_opts(Opts::new(
             "shipstern_block_metas_parsing_errors",
-            "Total block metas parsing errors",
+            "Block meta pipeline runs whose parser failed, counted once per matching pipeline",
         ))
         .unwrap()
     });
@@ -96,7 +96,7 @@ pub(crate) static SHIPSTERN_BLOCK_METAS_HANDLER_ERRORS: LazyLock<IntCounter> =
     LazyLock::new(|| {
         IntCounter::with_opts(Opts::new(
             "shipstern_block_metas_handler_errors",
-            "Total block metas handler errors",
+            "Block meta pipeline runs whose handlers failed, counted once per matching pipeline",
         ))
         .unwrap()
     });
@@ -105,14 +105,14 @@ pub(crate) static SHIPSTERN_BLOCK_METAS_HANDLER_ERRORS: LazyLock<IntCounter> =
 pub(crate) static SHIPSTERN_BLOCK_FOOTERS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_block_footers_received",
-        "Total block footers received",
+        "Total block footer updates received, counted once per update",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_BLOCK_FOOTERS_SUCCESSFUL: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_block_footers_successful",
-        "Total successfully processed block footers",
+        "Block footer pipeline runs that succeeded, counted once per matching pipeline",
     ))
     .unwrap()
 });
@@ -120,7 +120,7 @@ pub(crate) static SHIPSTERN_BLOCK_FOOTERS_PARSING_ERRORS: LazyLock<IntCounter> =
     LazyLock::new(|| {
         IntCounter::with_opts(Opts::new(
             "shipstern_block_footers_parsing_errors",
-            "Total block footers parsing errors",
+            "Block footer pipeline runs whose parser failed, counted once per matching pipeline",
         ))
         .unwrap()
     });
@@ -128,7 +128,7 @@ pub(crate) static SHIPSTERN_BLOCK_FOOTERS_HANDLER_ERRORS: LazyLock<IntCounter> =
     LazyLock::new(|| {
         IntCounter::with_opts(Opts::new(
             "shipstern_block_footers_handler_errors",
-            "Total block footers handler errors",
+            "Block footer pipeline runs whose handlers failed, counted once per matching pipeline",
         ))
         .unwrap()
     });
@@ -137,28 +137,28 @@ pub(crate) static SHIPSTERN_BLOCK_FOOTERS_HANDLER_ERRORS: LazyLock<IntCounter> =
 pub(crate) static SHIPSTERN_BLOCK_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_block_received",
-        "Total block received",
+        "Total block updates received, counted once per update",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_BLOCK_SUCCESSFUL: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_block_successful",
-        "Total successfully processed block",
+        "Block pipeline runs that succeeded, counted once per matching pipeline",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_BLOCK_PARSING_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_block_parsing_errors",
-        "Total block parsing errors",
+        "Block pipeline runs whose parser failed, counted once per matching pipeline",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_BLOCK_HANDLER_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_block_handler_errors",
-        "Total block handler errors",
+        "Block pipeline runs whose handlers failed, counted once per matching pipeline",
     ))
     .unwrap()
 });
@@ -167,7 +167,7 @@ pub(crate) static SHIPSTERN_BLOCK_HANDLER_ERRORS: LazyLock<IntCounter> = LazyLoc
 pub(crate) static SHIPSTERN_INSTRUCTIONS_SUCCESSFUL: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_instructions_successful",
-        "Total successfully processed instructions",
+        "Instructions parsed and handled without error, counted once per instruction and parser",
     ))
     .unwrap()
 });
@@ -175,7 +175,7 @@ pub(crate) static SHIPSTERN_INSTRUCTIONS_PARSING_ERRORS: LazyLock<IntCounter> =
     LazyLock::new(|| {
         IntCounter::with_opts(Opts::new(
             "shipstern_instructions_parsing_errors",
-            "Total parsing errors",
+            "Instruction parse failures, counted once per instruction and parser",
         ))
         .unwrap()
     });
@@ -183,7 +183,7 @@ pub(crate) static SHIPSTERN_INSTRUCTIONS_HANDLER_ERRORS: LazyLock<IntCounter> =
     LazyLock::new(|| {
         IntCounter::with_opts(Opts::new(
             "shipstern_instructions_handler_errors",
-            "Total handler errors",
+            "Instructions whose handlers failed, counted once per instruction and parser",
         ))
         .unwrap()
     });
@@ -192,28 +192,28 @@ pub(crate) static SHIPSTERN_INSTRUCTIONS_HANDLER_ERRORS: LazyLock<IntCounter> =
 pub(crate) static SHIPSTERN_SLOTS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_slots_received",
-        "Total slots received",
+        "Total slot updates received, counted once per update",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_SLOTS_SUCCESSFUL: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_slots_successful",
-        "Total successfully processed slots",
+        "Slot pipeline runs that succeeded, counted once per matching pipeline",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_SLOTS_PARSING_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_slots_parsing_errors",
-        "Total slots parsing errors",
+        "Slot pipeline runs whose parser failed, counted once per matching pipeline",
     ))
     .unwrap()
 });
 pub(crate) static SHIPSTERN_SLOTS_HANDLER_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::with_opts(Opts::new(
         "shipstern_slots_handler_errors",
-        "Total slots handler errors",
+        "Slot pipeline runs whose handlers failed, counted once per matching pipeline",
     ))
     .unwrap()
 });

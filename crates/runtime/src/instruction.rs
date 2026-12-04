@@ -232,7 +232,8 @@ mod tests {
     use yellowstone_grpc_proto::{
         geyser::SubscribeUpdateTransactionInfo,
         solana::storage::confirmed_block::{
-            CompiledInstruction, Message, MessageHeader, Transaction, TransactionStatusMeta,
+            CompiledInstruction, Message, MessageHeader, Transaction, TransactionError,
+            TransactionStatusMeta,
         },
     };
 
@@ -447,6 +448,13 @@ mod tests {
 
     /// Handler calls of a bundled `FilterPipeline` and a plain member for one instruction.
     async fn bundled_calls(user: shipstern_core::PrefilterBuilder) -> (usize, usize) {
+        bundled_calls_on(user, false).await
+    }
+
+    async fn bundled_calls_on(
+        user: shipstern_core::PrefilterBuilder,
+        failed_txn: bool,
+    ) -> (usize, usize) {
         let (fp, plain) = (Count::default(), Count::default());
         let members: Vec<BoxPipeline<'static, InstructionUpdate>> = vec![
             Box::new(FilterPipeline::new(OkParser, [fp.clone()], user)),
@@ -461,6 +469,10 @@ mod tests {
 
         if let Some(meta) = txn.transaction.as_mut().and_then(|t| t.meta.as_mut()) {
             meta.loaded_readonly_addresses.push(vec![6; 32]);
+
+            if failed_txn {
+                meta.err = Some(TransactionError { err: vec![1] });
+            }
         }
 
         bundle.handle(&txn).await.expect("handle should succeed");
@@ -506,6 +518,16 @@ mod tests {
             bundled_calls(include().transaction_signature(other_signature)).await,
             (0, 1)
         );
+    }
+
+    /// The bundle's server filter accepts failed transactions once any member does, so a
+    /// member that excludes them, the default, must skip them in the client.
+    #[tokio::test]
+    async fn bundled_filter_pipeline_skips_failed_transactions_it_excludes() {
+        let include = || Prefilter::builder().transaction_accounts_include([[9u8; 32]]);
+
+        assert_eq!(bundled_calls_on(include(), true).await, (0, 1));
+        assert_eq!(bundled_calls_on(include(), false).await, (1, 1));
     }
 
     const PROGRAM_A: [u8; 32] = [10u8; 32];

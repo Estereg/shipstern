@@ -40,7 +40,16 @@ use solana_transaction_status::{
     EncodedTransaction, EncodedTransactionWithStatusMeta, UiCompiledInstruction,
     UiInnerInstructions, UiInstruction, UiMessage,
 };
-use yellowstone_grpc_proto::geyser::{SubscribeUpdateAccount, SubscribeUpdateAccountInfo};
+use yellowstone_grpc_proto::{
+    geyser::{
+        SubscribeUpdateAccount, SubscribeUpdateAccountInfo, SubscribeUpdateTransaction,
+        SubscribeUpdateTransactionInfo,
+    },
+    solana::storage::confirmed_block::{
+        CompiledInstruction, InnerInstruction, InnerInstructions, Message, MessageHeader,
+        Transaction, TransactionError, TransactionStatusMeta,
+    },
+};
 
 const DEFAULT_RPC_ENDPOINT: &str = "https://api.devnet.solana.com";
 
@@ -226,7 +235,7 @@ pub fn get_account_pubkey_from_index(
 fn try_from_ui_instructions(
     ui_ixs: &[UiCompiledInstruction],
     accounts: &[String],
-    program_id: &str,
+    program_id: Option<&str>,
 ) -> Result<Vec<SerializableInstructionUpdate>, String> {
     let mut ixs: Vec<SerializableInstructionUpdate> = Vec::new();
     for (idx, ix) in ui_ixs.iter().enumerate() {
@@ -254,7 +263,7 @@ fn try_from_ui_instructions(
 fn try_from_ui_inner_ixs(
     ui_inner_ixs: &UiInnerInstructions,
     accounts: &[String],
-    program_id: &str,
+    program_id: Option<&str>,
 ) -> Result<Vec<SerializableInstructionUpdate>, String> {
     let mut ixs: Vec<SerializableInstructionUpdate> = Vec::new();
     for (idx, ix) in ui_inner_ixs.instructions.iter().enumerate() {
@@ -313,19 +322,19 @@ fn assign_logs_to_instructions(
     }
 }
 
+/// Keeps the instructions of `program_id`, or all of them without one.
 fn filter_ixs(
     ixs: Vec<SerializableInstructionUpdate>,
-    program_id: &str,
+    program_id: Option<&str>,
 ) -> Vec<SerializableInstructionUpdate> {
-    // Filter out instructions that matches the program
     ixs.into_iter()
-        .filter(|ix| ix.program.to_string().eq(program_id))
+        .filter(|ix| program_id.is_none_or(|program| ix.program.to_string() == program))
         .collect::<Vec<SerializableInstructionUpdate>>()
 }
 
-fn try_from_tx_meta<P: ProgramParser>(
+fn try_from_tx_meta(
     value: EncodedConfirmedTransactionWithStatusMeta,
-    parser: &P,
+    program_id: Option<&str>,
 ) -> Result<SerializableTransactionFixture, String> {
     let EncodedConfirmedTransactionWithStatusMeta {
         transaction,
@@ -342,7 +351,6 @@ fn try_from_tx_meta<P: ProgramParser>(
     let mut log_messages: Vec<String> = Vec::new();
 
     let mut account_keys: Vec<String> = Vec::new();
-    let program_id = parser.program_id().to_string();
 
     if let EncodedTransaction::Json(tx_data) = transaction {
         if let UiMessage::Raw(raw_message) = tx_data.message {
@@ -368,14 +376,14 @@ fn try_from_tx_meta<P: ProgramParser>(
 
             // filtering outer instructions by program id
             let mut program_filtered_ixs =
-                try_from_ui_instructions(&raw_message.instructions, &account_keys, &program_id)?;
+                try_from_ui_instructions(&raw_message.instructions, &account_keys, program_id)?;
 
             // filtering inner instructions by program id
             if let Some(inner_ixs) = inner_ixs
                 && !inner_ixs.is_empty()
             {
                 for ixs in inner_ixs {
-                    let inner_ixs = try_from_ui_inner_ixs(&ixs, &account_keys, &program_id)?;
+                    let inner_ixs = try_from_ui_inner_ixs(&ixs, &account_keys, program_id)?;
 
                     if !inner_ixs.is_empty() {
                         program_filtered_ixs.extend(inner_ixs);
@@ -419,20 +427,18 @@ macro_rules! account_fixture {
     };
 }
 
+/// Parse every instruction of the parser's program in a transaction fixture,
+/// in the order the runtime dispatches them.
 #[macro_export]
 macro_rules! tx_fixture {
-    ($sig:expr, $parser:expr) => {
-        match $crate::load_fixture($sig, $parser).await.unwrap() {
-            $crate::FixtureData::Instructions(fixture) => {
-                let futures = fixture.instructions.iter().map(|ix| {
-                    let parser = $parser.clone();
-                    async move { $crate::run_ix_parse!(parser, ix) }
-                });
-                $crate::futures::future::join_all(futures).await
-            },
-            f @ _ => panic!("Invalid transaction fixture {f:?}"),
-        }
-    };
+    ($sig:expr, $parser:expr) => {{
+        let ixs = $crate::load_instructions($sig, $parser).await.unwrap();
+        let futures = ixs.into_iter().map(|ix| {
+            let parser = $parser.clone();
+            async move { $crate::run_ix_parse!(parser, ix) }
+        });
+        $crate::futures::future::join_all(futures).await
+    }};
 }
 #[macro_export]
 macro_rules! run_account_parse {
@@ -449,25 +455,273 @@ macro_rules! run_ix_parse {
 
             // Ignore filtered instructions, but panic on actual errors
             Err(shipstern_core::ParseError::Filtered) => None,
-            Err(_) => panic!("parse error"),
+            Err(e) => panic!("parse error: {e:?}"),
         }
     };
 }
 
+/// Load a fixture, fetching it over RPC on the first use. A transaction
+/// fixture holds the instructions of the parser's program, as a flat list.
 pub async fn load_fixture<P: ProgramParser>(
     fixture: &str,
     parser: &P,
 ) -> Result<FixtureData, Box<dyn std::error::Error>> {
+    let program = parser.program_id().to_string();
+
+    match load_cached(fixture, &program).await? {
+        Cached::Account(account) => Ok(FixtureData::Account(account)),
+        Cached::Transaction(tx) => Ok(FixtureData::Instructions(try_from_tx_meta(
+            *tx,
+            Some(&program),
+        )?)),
+        Cached::Instructions(fixture) => Ok(FixtureData::Instructions(fixture)),
+    }
+}
+
+/// Load the instructions of the parser's program in a transaction fixture as
+/// the runtime dispatches them: every one in the CPI tree, each with its
+/// runtime path and its nested CPIs.
+///
+/// A fixture saved by an older version of this crate holds a flat list without
+/// the tree, so its instructions come back flat.
+pub async fn load_instructions<P: ProgramParser>(
+    signature: &str,
+    parser: &P,
+) -> Result<Vec<InstructionUpdate>, Box<dyn std::error::Error>> {
+    let program = parser.program_id();
+
+    match load_cached(signature, &program.to_string()).await? {
+        Cached::Transaction(tx) => program_instructions(*tx, program),
+        Cached::Instructions(fixture) => Ok(fixture.instructions.iter().map(Into::into).collect()),
+        Cached::Account(_) => Err("Not a transaction fixture".into()),
+    }
+}
+
+fn program_instructions(
+    tx: EncodedConfirmedTransactionWithStatusMeta,
+    program: shipstern_core::Pubkey,
+) -> Result<Vec<InstructionUpdate>, Box<dyn std::error::Error>> {
+    let outer = InstructionUpdate::build_from_txn(&to_transaction_update(tx)?)?;
+
+    Ok(outer
+        .iter()
+        .flat_map(InstructionUpdate::visit_all)
+        .filter(|ix| ix.program == program)
+        .cloned()
+        .collect())
+}
+
+#[allow(clippy::too_many_lines)]
+fn to_transaction_update(
+    value: EncodedConfirmedTransactionWithStatusMeta,
+) -> Result<SubscribeUpdateTransaction, Box<dyn std::error::Error>> {
+    let EncodedConfirmedTransactionWithStatusMeta {
+        transaction:
+            EncodedTransactionWithStatusMeta {
+                transaction,
+                meta,
+                version: _,
+            },
+        slot,
+        block_time: _,
+        transaction_index,
+    } = value;
+
+    let EncodedTransaction::Json(tx_data) = transaction else {
+        return Err("Expected JSON-encoded transaction fixture".into());
+    };
+    let UiMessage::Raw(raw_message) = tx_data.message else {
+        return Err("Expected raw UI message in transaction fixture".into());
+    };
+
+    let signature = tx_data
+        .signatures
+        .first()
+        .map(|s| decode_bs58_to_bytes(s))
+        .transpose()?
+        .unwrap_or_default();
+
+    let account_keys = raw_message
+        .account_keys
+        .iter()
+        .map(|k| decode_bs58_to_bytes(k))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let recent_blockhash = decode_bs58_to_bytes(&raw_message.recent_blockhash)?;
+
+    let instructions = raw_message
+        .instructions
+        .into_iter()
+        .map(|ix| {
+            Ok::<_, String>(CompiledInstruction {
+                program_id_index: u32::from(ix.program_id_index),
+                accounts: ix.accounts,
+                data: decode_bs58_to_bytes(&ix.data)?,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let header = Some(MessageHeader {
+        num_required_signatures: u32::from(raw_message.header.num_required_signatures),
+        num_readonly_signed_accounts: u32::from(raw_message.header.num_readonly_signed_accounts),
+        num_readonly_unsigned_accounts: u32::from(
+            raw_message.header.num_readonly_unsigned_accounts,
+        ),
+    });
+
+    let meta = meta
+        .map(
+            |m| -> Result<TransactionStatusMeta, Box<dyn std::error::Error>> {
+                let log_messages = match m.log_messages {
+                    OptionSerializer::Some(logs) => logs,
+                    _ => Vec::new(),
+                };
+                let (loaded_writable_addresses, loaded_readonly_addresses) =
+                    match m.loaded_addresses {
+                        OptionSerializer::Some(loaded) => (
+                            loaded
+                                .writable
+                                .iter()
+                                .map(|k| decode_bs58_to_bytes(k))
+                                .collect::<Result<Vec<_>, _>>()?,
+                            loaded
+                                .readonly
+                                .iter()
+                                .map(|k| decode_bs58_to_bytes(k))
+                                .collect::<Result<Vec<_>, _>>()?,
+                        ),
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                let inner_instructions = match m.inner_instructions {
+                    OptionSerializer::Some(groups) => groups
+                        .into_iter()
+                        .map(|g| {
+                            let instructions = g
+                                .instructions
+                                .into_iter()
+                                .map(|ix| match ix {
+                                    UiInstruction::Compiled(c) => Ok(InnerInstruction {
+                                        program_id_index: u32::from(c.program_id_index),
+                                        accounts: c.accounts,
+                                        data: decode_bs58_to_bytes(&c.data)?,
+                                        stack_height: c.stack_height,
+                                    }),
+                                    UiInstruction::Parsed(_) => {
+                                        Err("Expected compiled inner instruction".to_string())
+                                    },
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            Ok::<_, String>(InnerInstructions {
+                                index: u32::from(g.index),
+                                instructions,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => Vec::new(),
+                };
+                let err = m.err.map(|e| TransactionError {
+                    err: serde_json::to_vec(&e).unwrap_or_default(),
+                });
+                let compute_units_consumed = match m.compute_units_consumed {
+                    OptionSerializer::Some(cu) => Some(cu),
+                    _ => None,
+                };
+
+                Ok(TransactionStatusMeta {
+                    err,
+                    fee: m.fee,
+                    pre_balances: m.pre_balances,
+                    post_balances: m.post_balances,
+                    inner_instructions,
+                    inner_instructions_none: false,
+                    log_messages,
+                    log_messages_none: false,
+                    pre_token_balances: Vec::new(),
+                    post_token_balances: Vec::new(),
+                    rewards: Vec::new(),
+                    loaded_writable_addresses,
+                    loaded_readonly_addresses,
+                    return_data: None,
+                    return_data_none: true,
+                    compute_units_consumed,
+                    cost_units: None,
+                })
+            },
+        )
+        .transpose()?;
+
+    Ok(SubscribeUpdateTransaction {
+        slot,
+        bank_id: 0,
+        transaction: Some(SubscribeUpdateTransactionInfo {
+            signature,
+            is_vote: false,
+            transaction: Some(Transaction {
+                signatures: Vec::new(),
+                message: Some(Message {
+                    header,
+                    account_keys,
+                    recent_blockhash,
+                    instructions,
+                    versioned: false,
+                    address_table_lookups: Vec::new(),
+                    config: None,
+                }),
+            }),
+            meta,
+            index: transaction_index.map_or(0, u64::from),
+        }),
+    })
+}
+
+/// A fixture as saved on disk.
+#[derive(Debug)]
+enum Cached {
+    Account(SubscribeUpdateAccount),
+    /// The whole `getTransaction` response, so one file serves every program.
+    Transaction(Box<EncodedConfirmedTransactionWithStatusMeta>),
+    /// The format of older versions of this crate: usually only the
+    /// instructions of the program it was saved for.
+    Instructions(SerializableTransactionFixture),
+}
+
+async fn load_cached(fixture: &str, program: &str) -> Result<Cached, Box<dyn std::error::Error>> {
     ensure_dir(Path::new(FIXTURES_PATH))?;
     let path = fixture_path(fixture)?;
 
-    if path.is_file() {
-        read_fixture(&path)
-    } else {
-        fetch_fixture(fixture, parser)
-            .await
-            .and_then(write_fixture(path))
+    if let Some(cached) = read_cached_for(&path, program)? {
+        return Ok(cached);
     }
+
+    let cached = fetch_cached(fixture).await?;
+    write_cached(&path, &cached)?;
+
+    Ok(cached)
+}
+
+/// The saved fixture, unless it is missing or was saved for another program.
+fn read_cached_for(
+    path: &Path,
+    program: &str,
+) -> Result<Option<Cached>, Box<dyn std::error::Error>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+
+    match read_cached(path)? {
+        Cached::Instructions(fixture) if saved_for_another_program(&fixture, program) => Ok(None),
+        cached => Ok(Some(cached)),
+    }
+}
+
+/// Older versions saved only the instructions of the parser's program, so a
+/// file whose instructions all belong to one other program has none of ours.
+fn saved_for_another_program(fixture: &SerializableTransactionFixture, program: &str) -> bool {
+    let mut programs = fixture.instructions.iter().map(|ix| ix.program);
+
+    programs
+        .next()
+        .is_some_and(|first| first.to_string() != program && programs.all(|p| p == first))
 }
 
 fn convert_account_info(pubkey: Pubkey) -> impl Fn(Account) -> ClientResult<AccountInfo> {
@@ -509,10 +763,7 @@ pub enum FixtureData {
     Instructions(SerializableTransactionFixture),
 }
 
-async fn fetch_fixture<P: ProgramParser>(
-    fixture: &str,
-    parser: &P,
-) -> Result<FixtureData, Box<dyn std::error::Error>> {
+async fn fetch_cached(fixture: &str) -> Result<Cached, Box<dyn std::error::Error>> {
     let fixture_type = get_fixture_type(fixture);
 
     match fixture_type {
@@ -525,9 +776,7 @@ async fn fetch_fixture<P: ProgramParser>(
                 .await
                 .and_then(convert_account_info(pubkey))?;
 
-            Ok(FixtureData::Account(SubscribeUpdateAccount::from(
-                account_info,
-            )))
+            Ok(Cached::Account(SubscribeUpdateAccount::from(account_info)))
         },
         FixtureType::Signature => {
             let signature = Signature::from_str(fixture)?;
@@ -540,9 +789,7 @@ async fn fetch_fixture<P: ProgramParser>(
                 .await
                 .map_err(|e| format!("Error fetching tx: {e:?}"))?;
 
-            let fixture = try_from_tx_meta(tx, parser)?;
-
-            Ok(FixtureData::Instructions(fixture))
+            Ok(Cached::Transaction(Box::new(tx)))
         },
         FixtureType::Invalid => Err("Invalid fixture".into()),
     }
@@ -558,24 +805,16 @@ fn get_transaction_params(signature: &str) -> serde_json::Value {
     }])
 }
 
-fn write_fixture(
-    path: PathBuf,
-) -> impl Fn(FixtureData) -> Result<FixtureData, Box<dyn std::error::Error>> {
-    move |data: FixtureData| {
-        match data.clone() {
-            FixtureData::Account(account) => {
-                let writable = AccountInfo::try_from(account.clone())?;
-                let data = serde_json::to_string(&writable)?;
+fn write_cached(path: &Path, cached: &Cached) -> Result<(), Box<dyn std::error::Error>> {
+    let data = match cached {
+        Cached::Account(account) => {
+            serde_json::to_string(&AccountInfo::try_from(account.clone())?)?
+        },
+        Cached::Transaction(tx) => serde_json::to_string(tx)?,
+        Cached::Instructions(fixture) => serde_json::to_string(fixture)?,
+    };
 
-                write_atomically(&path, data.as_bytes())?;
-            },
-            FixtureData::Instructions(fixture) => {
-                let data = serde_json::to_string(&fixture)?;
-                write_atomically(&path, data.as_bytes())?;
-            },
-        }
-        Ok(data)
-    }
+    Ok(write_atomically(path, data.as_bytes())?)
 }
 
 /// Writes to a sibling temp file and renames it into place, so a concurrent reader sees either
@@ -642,9 +881,23 @@ pub fn read_account_fixture(data: &[u8]) -> Result<FixtureData, Box<dyn std::err
     )))
 }
 
+/// Read a transaction fixture. One saved as a whole transaction yields the
+/// instructions of every program.
 pub fn read_instructions_fixture(data: &[u8]) -> Result<FixtureData, Box<dyn std::error::Error>> {
-    // Try new format first (object with instructions + log_messages),
-    // fall back to old format (plain array of instructions).
+    match read_transaction_fixture(data)? {
+        Cached::Transaction(tx) => Ok(FixtureData::Instructions(try_from_tx_meta(*tx, None)?)),
+        Cached::Instructions(fixture) => Ok(FixtureData::Instructions(fixture)),
+        Cached::Account(_) => Err("Not a transaction fixture".into()),
+    }
+}
+
+fn read_transaction_fixture(data: &[u8]) -> Result<Cached, Box<dyn std::error::Error>> {
+    if let Ok(tx) = serde_json::from_slice::<EncodedConfirmedTransactionWithStatusMeta>(data) {
+        return Ok(Cached::Transaction(Box::new(tx)));
+    }
+
+    // An object with instructions and log messages, or a plain array of
+    // instructions from before log messages were saved.
     let fixture: SerializableTransactionFixture =
         serde_json::from_slice::<SerializableTransactionFixture>(data).or_else(|_| {
             let instructions: Vec<SerializableInstructionUpdate> = serde_json::from_slice(data)?;
@@ -655,13 +908,33 @@ pub fn read_instructions_fixture(data: &[u8]) -> Result<FixtureData, Box<dyn std
             })
         })?;
 
-    Ok(FixtureData::Instructions(fixture))
+    Ok(Cached::Instructions(fixture))
 }
 
 pub fn read_fixture(path: &Path) -> Result<FixtureData, Box<dyn std::error::Error>> {
     let data = std::fs::read(path)?;
 
-    let fixture_type = get_fixture_type(
+    match fixture_type_of(path)? {
+        FixtureType::Pubkey => read_account_fixture(&data),
+        FixtureType::Signature => read_instructions_fixture(&data),
+        FixtureType::Invalid => Err("Invalid fixture".into()),
+    }
+}
+
+fn read_cached(path: &Path) -> Result<Cached, Box<dyn std::error::Error>> {
+    let data = std::fs::read(path)?;
+
+    match fixture_type_of(path)? {
+        FixtureType::Pubkey => Ok(Cached::Account(SubscribeUpdateAccount::from(
+            serde_json::from_slice::<AccountInfo>(&data)?,
+        ))),
+        FixtureType::Signature => read_transaction_fixture(&data),
+        FixtureType::Invalid => Err("Invalid fixture".into()),
+    }
+}
+
+fn fixture_type_of(path: &Path) -> Result<FixtureType, Box<dyn std::error::Error>> {
+    Ok(get_fixture_type(
         path.file_stem()
             .ok_or("Invalid fixture path")?
             .to_str()
@@ -669,13 +942,7 @@ pub fn read_fixture(path: &Path) -> Result<FixtureData, Box<dyn std::error::Erro
             .split('_')
             .next()
             .ok_or("Invalid fixture path")?,
-    );
-
-    match fixture_type {
-        FixtureType::Pubkey => read_account_fixture(&data),
-        FixtureType::Signature => read_instructions_fixture(&data),
-        FixtureType::Invalid => Err("Invalid fixture".into()),
-    }
+    ))
 }
 
 pub fn decode_bs58_to_bytes(bs58: &str) -> Result<Vec<u8>, String> {
@@ -687,10 +954,6 @@ pub fn decode_bs58_to_bytes(bs58: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
-    use shipstern_core::{ParseError, ParseResult, Parser, Prefilter};
-
     use super::*;
 
     #[test]
@@ -755,26 +1018,6 @@ mod tests {
 
     const FRMIX: &str = "FRMiX94PWHbndvySq8xyRx185GvPeggUeKaLmZgVdd4";
 
-    #[derive(Debug, Clone, Copy)]
-    struct Frmix;
-
-    impl Parser for Frmix {
-        type Input = InstructionUpdate;
-        type Output = ();
-
-        fn id(&self) -> Cow<'static, str> { "frmix".into() }
-
-        fn prefilter(&self) -> Prefilter { Prefilter::default() }
-
-        async fn parse(&self, _: &InstructionUpdate) -> ParseResult<()> {
-            Err(ParseError::Filtered)
-        }
-    }
-
-    impl ProgramParser for Frmix {
-        fn program_id(&self) -> shipstern_core::Pubkey { FRMIX.parse().unwrap_or_default() }
-    }
-
     /// Shortened from mainnet tx `2ncVUzCo...`: the Ed25519 precompile at
     /// index 2 writes no lines, so index 3 keeps its own.
     #[test]
@@ -826,7 +1069,7 @@ mod tests {
         });
 
         let tx = serde_json::from_value(tx).unwrap();
-        let fixture = try_from_tx_meta(tx, &Frmix).unwrap();
+        let fixture = try_from_tx_meta(tx, Some(FRMIX)).unwrap();
 
         let [ix] = fixture.instructions.as_slice() else {
             panic!("expected one FRMiX instruction");

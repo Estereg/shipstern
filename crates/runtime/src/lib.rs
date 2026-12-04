@@ -34,6 +34,7 @@ pub mod config;
 mod handle;
 pub mod handler;
 pub mod instruction;
+mod signal;
 
 pub mod sources;
 
@@ -271,6 +272,9 @@ impl<S: SourceTrait> Runtime<S> {
     /// │        ▼              ▼               ▼              ▼              │
     /// │   drain -> Ok    ServerHangup     ServerHangup     Other            │
     /// │                                                                     │
+    /// │   Each error exit stops the buffer and waits for in-flight          │
+    /// │   handlers, as a signal does. A signal during the wait ends it.     │
+    /// │                                                                     │
     /// │    ┌──────────────────────────────────────────────────────────┐     │
     /// │    │ ReceiverDropped: join the buffer and return its result,  │     │
     /// │    │ so a buffer error that closed rx is still the error      │     │
@@ -354,48 +358,8 @@ impl<S: SourceTrait> Runtime<S> {
             .abort_handle(),
         );
 
-        let signal;
-
-        #[cfg(unix)]
-        {
-            use futures_util::stream::{FuturesUnordered, StreamExt};
-            use tokio::signal::unix::SignalKind;
-
-            let mut stream = [
-                SignalKind::hangup(),
-                SignalKind::interrupt(),
-                SignalKind::quit(),
-                SignalKind::terminate(),
-            ]
-            .into_iter()
-            .map(|k| {
-                tokio::signal::unix::signal(k).map(|mut s| async move {
-                    s.recv().await;
-                    Ok(k)
-                })
-            })
-            .collect::<Result<FuturesUnordered<_>, _>>()
-            .map_err(|e| Box::new(e.into()))?;
-
-            signal = async move { stream.next().await.transpose() }
-        }
-
-        #[cfg(not(unix))]
-        {
-            use std::fmt;
-
-            use futures_util::TryFutureExt;
-
-            struct CtrlC;
-
-            impl fmt::Debug for CtrlC {
-                fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("^C") }
-            }
-
-            signal = tokio::signal::ctrl_c()
-                .map_ok(|()| Some(CtrlC))
-                .map_err(Into::into);
-        }
+        // Listens for the whole run, so a second signal can cut the drain short.
+        let mut signals = signal::Signals::new().map_err(|e| Box::new(e.into()))?;
 
         let mut buffer = buffer::Buffer::run_yellowstone(self.buffer, updates_rx, self.pipelines);
 
@@ -405,7 +369,7 @@ impl<S: SourceTrait> Runtime<S> {
         let stop_ty = tokio::select! {
             biased;
 
-            s = signal => StopType::Signal(s),
+            s = signals.recv() => StopType::Signal(s),
             status = status_rx => StopType::SourceExit(status),
             b = buffer.wait_for_stop() => StopType::Buffer(b),
         };
@@ -413,7 +377,7 @@ impl<S: SourceTrait> Runtime<S> {
         match stop_ty {
             StopType::Signal(Ok(Some(s))) => {
                 tracing::warn!("{s:?} received, shutting down...");
-                Self::force_stop_buffer(buffer).await;
+                Self::force_stop_buffer(buffer, &mut signals).await;
                 Ok(())
             },
             StopType::Signal(Ok(None)) => Err(std::io::Error::new(
@@ -422,9 +386,10 @@ impl<S: SourceTrait> Runtime<S> {
             )
             .into()),
             StopType::Buffer(result) => result,
-            StopType::Signal(Err(e)) => Err(e),
+            StopType::Signal(Err(e)) => Err(e.into()),
             StopType::SourceExit(Ok(Err(err))) => {
                 tracing::error!(err = %Chain(&err), "Source stopped: error");
+                Self::force_stop_buffer(buffer, &mut signals).await;
                 Err(err)
             },
             StopType::SourceExit(Ok(Ok(status))) => match status {
@@ -438,19 +403,23 @@ impl<S: SourceTrait> Runtime<S> {
                 },
                 SourceExitStatus::StreamEnded => {
                     tracing::warn!("Source stopped: stream ended unexpectedly");
+                    Self::force_stop_buffer(buffer, &mut signals).await;
                     Err(Error::ServerHangup)
                 },
                 SourceExitStatus::StreamError { code, message } => {
                     tracing::error!(?code, %message, "Source stopped: stream error");
+                    Self::force_stop_buffer(buffer, &mut signals).await;
                     Err(Error::YellowstoneStatus(Status::new(code, message)))
                 },
                 SourceExitStatus::Error(msg) => {
                     tracing::error!(%msg, "Source stopped: error");
+                    Self::force_stop_buffer(buffer, &mut signals).await;
                     Err(Error::Other(msg.into()))
                 },
             },
             StopType::SourceExit(Err(_)) => {
                 tracing::warn!("Source task ended without reporting, most likely a panic");
+                Self::force_stop_buffer(buffer, &mut signals).await;
                 Err(Error::ClientHangup)
             },
         }?;
@@ -458,11 +427,17 @@ impl<S: SourceTrait> Runtime<S> {
         Ok(())
     }
 
-    async fn force_stop_buffer(buffer: buffer::Buffer) {
-        match buffer.join().await {
-            Err(e) => tracing::warn!(err = %Chain(&e), "Error stopping runtime buffer"),
-            Ok(c) => c.as_unit(),
-        }
+    /// Stops the buffer and waits, up to its drain ceiling, for the handlers
+    /// already running. Another signal ends the wait early.
+    async fn force_stop_buffer(buffer: buffer::Buffer, signals: &mut signal::Signals) {
+        let stop = async {
+            match buffer.join().await {
+                Err(e) => tracing::warn!(err = %Chain(&e), "Error stopping runtime buffer"),
+                Ok(c) => c.as_unit(),
+            }
+        };
+
+        signal::drain_unless_signalled(stop, signals.recv()).await;
     }
 }
 

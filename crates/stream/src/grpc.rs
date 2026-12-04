@@ -1,4 +1,4 @@
-use std::{collections::HashMap, future::Future, pin::Pin, task::Poll};
+use std::{collections::HashMap, future::Future, pin::Pin, task::Poll, time::Duration};
 
 use futures_util::StreamExt;
 use shipstern::{stop, Handler, HandlerResult};
@@ -62,8 +62,7 @@ impl ProgramStreams for Service {
             },
         )?;
 
-        static NO_RX: [Receiver; 0] = [];
-        let rxs = self.0.get(&pubkey).map_or(NO_RX.as_slice(), AsRef::as_ref);
+        let rxs = self.get(&pubkey)?;
 
         let stream = futures_util::stream::select_all(rxs.iter().map(new_receiver_stream));
 
@@ -87,16 +86,27 @@ impl ProgramStreams for Service {
 
         // A program listed twice must still send each update only once.
         let mut seen = std::collections::HashSet::new();
-        let rxs: Vec<_> = pubkeys
+        let rxs = pubkeys
             .iter()
             .filter(|key| seen.insert(*key))
-            .filter_map(|key| self.0.get(key))
-            .flatten()
-            .collect();
+            .map(|key| self.get(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rxs: Vec<_> = rxs.into_iter().flatten().collect();
 
         let stream = futures_util::stream::select_all(rxs.iter().map(|rx| new_receiver_stream(rx)));
 
         Ok(Response::new(stream))
+    }
+}
+
+impl Service {
+    /// An unknown program is an error, so a client that asks for the wrong one
+    /// is not left waiting on a stream that ends at once.
+    fn get(&self, program: &Pubkey) -> Result<&[Receiver], Status> {
+        self.0
+            .get(program)
+            .map(AsRef::as_ref)
+            .ok_or_else(|| Status::not_found(format!("no parser registered for program {program}")))
     }
 }
 
@@ -123,6 +133,11 @@ fn into_update(item: RecvItem) -> UpdateItem {
         ))),
     }
 }
+
+/// How long [`Server::stop`] waits for open subscriptions to finish. A client
+/// that stopped reading keeps its stream open, so past this the server is
+/// dropped instead.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct Server(stop::StopTx, JoinHandle<Result<(), transport::Error>>);
@@ -166,9 +181,25 @@ impl Server {
         ))
     }
 
-    pub async fn stop(self) -> Result<(), Error> {
-        self.0.maybe_send();
-        flatten_error(self.1.await)
+    pub async fn stop(self) -> Result<(), Error> { self.stop_within(SHUTDOWN_GRACE).await }
+
+    async fn stop_within(self, grace: Duration) -> Result<(), Error> {
+        let Self(stop, mut task) = self;
+        stop.maybe_send();
+
+        if let Ok(res) = tokio::time::timeout(grace, &mut task).await {
+            return flatten_error(res);
+        }
+
+        // Tonic serves each connection on its own task, so a stalled one lives
+        // on until its client goes away or the Tokio runtime is dropped.
+        tracing::warn!(
+            grace_secs = grace.as_secs(),
+            "gRPC clients did not close within the shutdown grace period; dropping the server"
+        );
+        task.abort();
+
+        Ok(())
     }
 }
 
@@ -246,5 +277,87 @@ mod tests {
 
         let updates: Vec<_> = stream.collect().await;
         assert_eq!(updates.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn subscribing_to_an_unserved_program_is_not_found() {
+        const OTHER: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+        let (_tx, rx) = broadcast::channel(1);
+        let service = Service(Channels::from([(
+            PROGRAM.parse().unwrap(),
+            Box::from([rx]),
+        )]));
+
+        let Err(one) = service
+            .subscribe(Request::new(SubscribeRequest {
+                program: OTHER.into(),
+            }))
+            .await
+        else {
+            panic!("an unserved program must not stream");
+        };
+        assert_eq!(one.code(), tonic::Code::NotFound);
+
+        let Err(many) = service
+            .subscribe_many(Request::new(SubscribeManyRequest {
+                programs: vec![PROGRAM.into(), OTHER.into()],
+            }))
+            .await
+        else {
+            panic!("an unserved program must not stream");
+        };
+        assert_eq!(many.code(), tonic::Code::NotFound);
+    }
+
+    /// A client that subscribes and then never reads fills its flow-control
+    /// window, so its stream can't finish and graceful shutdown never ends.
+    #[tokio::test]
+    async fn stop_does_not_wait_forever_on_a_client_that_stopped_reading() {
+        use shipstern_proto::stream::program_streams_client::ProgramStreamsClient;
+
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let (tx, rx) = broadcast::channel(64);
+        let channels = Channels::from([(PROGRAM.parse().unwrap(), Box::from([rx]))]);
+        let server = Server::run(GrpcConfig { address }, &[], channels).unwrap();
+
+        let endpoint = transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .initial_stream_window_size(65_535)
+            .initial_connection_window_size(65_535);
+        let mut client = loop {
+            if let Ok(channel) = endpoint.connect().await {
+                break ProgramStreamsClient::new(channel);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let _unread = client
+            .subscribe(SubscribeRequest {
+                program: PROGRAM.into(),
+            })
+            .await
+            .unwrap();
+
+        for _ in 0..32 {
+            tx.send(Any {
+                type_url: "test".into(),
+                value: vec![0; 64 * 1024],
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.stop_within(Duration::from_millis(200)),
+        )
+        .await
+        .expect("stop must give up on a client that stopped reading");
+        assert!(stopped.is_ok(), "{stopped:?}");
     }
 }

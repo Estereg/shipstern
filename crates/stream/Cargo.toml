@@ -19,7 +19,7 @@ futures-util = { workspace = true, features = ["sink"] }
 prometheus = { workspace = true, features = ["push"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
 shipstern-core = { workspace = true }
