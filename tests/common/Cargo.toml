@@ -7,3 +7,5 @@ publish = false
 [dependencies]
 shipstern-core = { workspace = true }
 tempfile = "3"
+prost-reflect = "0.16"
+protox-parse = "0.9"

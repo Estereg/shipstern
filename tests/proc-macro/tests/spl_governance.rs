@@ -164,7 +164,8 @@ async fn parse_execute_transaction_ix() {
 }
 
 ///
-/// Proto encode round-trip for instruction dispatch.
+/// Proto encode → decode round-trip for instruction dispatch: the bytes decode
+/// back to the original `CastVote` and match `PROTOBUF_SCHEMA`.
 ///
 #[tokio::test]
 async fn proto_round_trip_cast_vote_ix() {
@@ -177,15 +178,44 @@ async fn proto_round_trip_cast_vote_ix() {
 
     let original = ixs
         .iter()
-        .find_map(|ix| ix.as_ref())
-        .expect("no instruction found");
+        .flatten()
+        .find(|ix| {
+            matches!(
+                ix.instruction,
+                spl_governance::instruction::Instruction::CastVote { .. }
+            )
+        })
+        .expect("no CastVote instruction found");
 
-    let mut buf = Vec::new();
+    let buf = original.encode_to_vec();
 
-    original.encode(&mut buf).expect("proto encode failed");
-
-    assert!(!buf.is_empty(), "encoded bytes should not be empty");
     assert_eq!(original.encoded_len(), buf.len());
+
+    // `Instructions` has no `Default`, so decode into a value holding another
+    // variant: the decoded oneof must replace it entirely.
+    let mut decoded = spl_governance::Instructions {
+        instruction: spl_governance::instruction::Instruction::ExecuteTransaction {
+            accounts: Default::default(),
+            args: Default::default(),
+        },
+    };
+
+    decoded.merge(buf.as_slice()).expect("proto decode failed");
+
+    assert_eq!(&decoded, original);
+
+    let dynamic = shipstern_test_utils::decode_with_schema(
+        spl_governance::PROTOBUF_SCHEMA,
+        "spl_governance.Instructions",
+        &buf,
+    );
+
+    let fields: Vec<_> = dynamic
+        .fields()
+        .map(|(f, _)| (f.name().to_owned(), f.number()))
+        .collect();
+
+    assert_eq!(fields, [("cast_vote".to_owned(), 14)]);
 }
 
 #[tokio::test]

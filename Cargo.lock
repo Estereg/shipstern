@@ -1170,7 +1170,6 @@ dependencies = [
 name = "bpf-loader-parser-test"
 version = "0.0.0"
 dependencies = [
- "regex",
  "shipstern-bpf-loader-parser",
  "shipstern-core",
  "shipstern-mock",
@@ -6224,6 +6223,7 @@ dependencies = [
  "shipstern",
  "shipstern-spl-token-parser",
  "shipstern-yellowstone-grpc-source",
+ "tokio",
  "toml",
  "tracing",
  "tracing-opentelemetry",
@@ -6424,6 +6424,7 @@ dependencies = [
  "borsh",
  "bytemuck",
  "prost 0.14.4",
+ "prost-types 0.14.4",
  "shipstern-core",
  "shipstern-mock",
  "shipstern-parser",
@@ -6494,6 +6495,8 @@ dependencies = [
 name = "shipstern-test-utils"
 version = "0.0.0"
 dependencies = [
+ "prost-reflect",
+ "protox-parse",
  "shipstern-core",
  "tempfile",
 ]

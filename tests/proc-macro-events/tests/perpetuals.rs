@@ -4,7 +4,8 @@ use shipstern_core::Parser;
 use shipstern_mock::tx_fixture;
 use shipstern_proc_macro::include_shipstern_parser;
 
-const EVENT_IX_TAG: [u8; 8] = 0x1d9a_cb51_2ea5_45e4_u64.to_le_bytes();
+/// The anchor `emit_cpi!` tag that wraps every self-CPI event payload.
+const EVENT_IX_TAG: [u8; 8] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d];
 
 include_shipstern_parser!("../idls/perpetuals.json");
 
@@ -103,11 +104,11 @@ async fn parse_borrow_from_custody_with_cpi_event() {
 // ---------------------------------------------------------------------------
 
 ///
-/// Proto encode round-trip for the combined `ProgramEventOutput` wrapper.
+/// Proto round-trip for the combined `ProgramEventOutput` wrapper.
 ///
-/// Verifies that the manual `prost::Message` impl on `ProgramEventOutput`
-/// correctly encodes both the instruction (tag 1) and events (tag 2),
-/// and that `encoded_len()` matches the actual output size.
+/// The wrapper encodes the instruction at tag 1 and the events at tag 2. The
+/// bytes must decode against `PROTOBUF_SCHEMA`, and the instruction and event
+/// inside must decode back to the original generated values.
 ///
 #[tokio::test]
 async fn proto_round_trip_anchor_event_output() {
@@ -121,14 +122,61 @@ async fn proto_round_trip_anchor_event_output() {
         .expect("no parsed output");
 
     assert!(output.instruction.is_some());
-    assert!(!output.program_events.is_empty());
+    assert_eq!(output.program_events.len(), 1);
 
-    let mut buf = Vec::new();
+    let buf = output.encode_to_vec();
 
-    output.encode(&mut buf).expect("proto encode failed");
-
-    assert!(!buf.is_empty());
     assert_eq!(output.encoded_len(), buf.len());
+
+    let dynamic = shipstern_test_utils::decode_with_schema(
+        perpetuals::PROTOBUF_SCHEMA,
+        "perpetuals.ProgramEventOutput",
+        &buf,
+    );
+
+    let ix = dynamic.get_field_by_name("instruction").expect("instruction field missing");
+    let ix = ix.as_message().expect("instruction is a message");
+
+    let ix_fields: Vec<_> = ix.fields().map(|(f, _)| f.name().to_owned()).collect();
+
+    assert_eq!(ix_fields, ["borrow_from_custody"]);
+
+    // The generated types have no `Default`: decode into another variant,
+    // which the decoded oneof must replace entirely.
+    let mut decoded_ix = perpetuals::Instructions {
+        instruction: perpetuals::instruction::Instruction::Init {
+            accounts: Default::default(),
+            args: Default::default(),
+        },
+    };
+
+    decoded_ix.merge(ix.encode_to_vec().as_slice()).expect("instruction decodes");
+
+    assert_eq!(Some(&decoded_ix), output.instruction.as_ref());
+
+    let events = dynamic.get_field_by_name("program_events").expect("program_events missing");
+    let events = events.as_list().expect("program_events is a list");
+
+    let [event] = events else {
+        panic!("expected one event, got {}", events.len());
+    };
+
+    let event = event.as_message().expect("event is a message");
+
+    let event_fields: Vec<_> = event.fields().map(|(f, _)| f.name().to_owned()).collect();
+
+    assert_eq!(event_fields, ["borrow_from_custody_event"]);
+
+    let mut decoded_event = perpetuals::Events {
+        event: perpetuals::event::Event::CreatePositionRequestEvent {
+            accounts: Default::default(),
+            args: Default::default(),
+        },
+    };
+
+    decoded_event.merge(event.encode_to_vec().as_slice()).expect("event decodes");
+
+    assert_eq!(decoded_event, output.program_events[0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -273,29 +321,51 @@ fn resolve_events_from_logs_returns_empty_for_no_matches() {
     assert!(events.is_empty());
 }
 
+const PERP_INVOKE: &str = "Program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu invoke [1]";
+const PERP_SUCCESS: &str = "Program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu success";
+
 #[test]
 fn resolve_events_from_logs_skips_invalid_base64() {
-    let logs = vec!["Program data: !!!invalid-base64!!!".to_string()];
+    use base64::Engine;
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(load_cpi_event_payload_from_fixture());
+
+    // The valid line proves the frame is scanned, so the bad line is skipped by
+    // the base64 decode and not by the frame check.
+    let logs = vec![
+        PERP_INVOKE.to_string(),
+        "Program data: !!!invalid-base64!!!".to_string(),
+        format!("Program data: {encoded}"),
+        PERP_SUCCESS.to_string(),
+    ];
+
     let events = perpetuals::resolve_events_from_logs(&logs);
-    assert!(events.is_empty());
+
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0].event,
+        perpetuals::event::Event::BorrowFromCustodyEvent { .. }
+    ));
 }
 
 #[test]
 fn resolve_events_from_logs_skips_non_matching_discriminator() {
     use base64::Engine;
 
-    let fake_data = vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00];
+    // A real event body behind an unknown discriminator: it would decode if the
+    // discriminator compare were skipped.
+    let mut fake_data = load_cpi_event_payload_from_fixture();
+    fake_data[..8].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00]);
+
     let encoded = base64::engine::general_purpose::STANDARD.encode(&fake_data);
-    let logs = vec![format!("Program data: {encoded}")];
+    let logs = vec![
+        PERP_INVOKE.to_string(),
+        format!("Program data: {encoded}"),
+        PERP_SUCCESS.to_string(),
+    ];
 
     let events = perpetuals::resolve_events_from_logs(&logs);
     assert!(events.is_empty());
-}
-
-#[test]
-fn event_ix_tag_constant_is_correct() {
-    let expected = 0x1d9a_cb51_2ea5_45e4_u64.to_le_bytes();
-    assert_eq!(EVENT_IX_TAG, expected);
 }
 
 #[test]

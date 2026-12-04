@@ -10,5 +10,3 @@ shipstern-core = { workspace = true, features = ["proto"] }
 shipstern-mock = { workspace = true }
 
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-
-regex = { workspace = true }

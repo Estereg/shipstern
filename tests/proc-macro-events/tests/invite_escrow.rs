@@ -72,6 +72,10 @@ async fn parse_initialize_token_transaction() {
 // Proto encode round-trip
 // ---------------------------------------------------------------------------
 
+///
+/// The `ProgramEventOutput` bytes decode against `PROTOBUF_SCHEMA`, and the
+/// instruction and event inside decode back to the original generated values.
+///
 #[tokio::test]
 async fn proto_round_trip() {
     let parser = invite_escrow::InstructionParser;
@@ -86,11 +90,58 @@ async fn proto_round_trip() {
         .find_map(|out| out.as_ref())
         .expect("no parsed output");
 
-    let mut buf = Vec::new();
-    output.encode(&mut buf).expect("proto encode failed");
+    let buf = output.encode_to_vec();
 
-    assert!(!buf.is_empty());
     assert_eq!(output.encoded_len(), buf.len());
+
+    let dynamic = shipstern_test_utils::decode_with_schema(
+        invite_escrow::PROTOBUF_SCHEMA,
+        "invite_escrow.ProgramEventOutput",
+        &buf,
+    );
+
+    let ix = dynamic.get_field_by_name("instruction").expect("instruction field missing");
+    let ix = ix.as_message().expect("instruction is a message");
+
+    let ix_fields: Vec<_> = ix.fields().map(|(f, _)| f.name().to_owned()).collect();
+
+    assert_eq!(ix_fields, ["initialize"]);
+
+    // The generated types have no `Default`: decode into another variant,
+    // which the decoded oneof must replace entirely.
+    let mut decoded_ix = invite_escrow::Instructions {
+        instruction: invite_escrow::instruction::Instruction::Claim {
+            accounts: Default::default(),
+            args: Default::default(),
+        },
+    };
+
+    decoded_ix.merge(ix.encode_to_vec().as_slice()).expect("instruction decodes");
+
+    assert_eq!(Some(&decoded_ix), output.instruction.as_ref());
+
+    let events = dynamic.get_field_by_name("program_events").expect("program_events missing");
+    let events = events.as_list().expect("program_events is a list");
+
+    let decoded_events: Vec<_> = events
+        .iter()
+        .map(|event| {
+            let event = event.as_message().expect("event is a message");
+
+            let mut decoded = invite_escrow::Events {
+                event: invite_escrow::event::Event::Claim {
+                    accounts: Default::default(),
+                    args: Default::default(),
+                },
+            };
+
+            decoded.merge(event.encode_to_vec().as_slice()).expect("event decodes");
+
+            decoded
+        })
+        .collect();
+
+    assert_eq!(decoded_events, output.program_events);
 }
 
 #[test]

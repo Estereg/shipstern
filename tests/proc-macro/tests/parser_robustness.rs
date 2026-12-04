@@ -40,7 +40,7 @@ fn path() -> shipstern_core::instruction::Path { shipstern_core::instruction::Pa
 ///
 /// Tally of parse outcomes.
 ///
-/// Account arms are recorded by name rather than counted. A count cannot tell a
+/// Arms are recorded by name rather than counted. A count cannot tell a
 /// corpus that reached several arms from one that tripped the same unconditional
 /// arm every time, and an unconditional arm is exactly what a zero-width
 /// discriminator generates.
@@ -49,6 +49,7 @@ fn path() -> shipstern_core::instruction::Path { shipstern_core::instruction::Pa
 struct Outcomes {
     ix_ok: usize,
     ix_err: usize,
+    ix_arms: std::collections::BTreeSet<&'static str>,
     acct_arms: std::collections::BTreeSet<&'static str>,
     acct_err: usize,
 }
@@ -60,10 +61,16 @@ struct Outcomes {
 /// also true of a corpus that bounced off the first length check every time.
 ///
 fn drive(data: &[u8], accounts: &[shipstern_core::Pubkey], seen: &mut Outcomes) {
-    if discriminator_guards::resolve_instruction_default(accounts, data, &path()).is_ok() {
-        seen.ix_ok += 1;
-    } else {
-        seen.ix_err += 1;
+    match discriminator_guards::resolve_instruction_default(accounts, data, &path()) {
+        Ok(parsed) => {
+            seen.ix_ok += 1;
+            seen.ix_arms.insert(match parsed.instruction {
+                discriminator_guards::instruction::Instruction::WellFormedIx { .. } => {
+                    "WellFormedIx"
+                },
+            });
+        },
+        Err(_) => seen.ix_err += 1,
     }
 
     match discriminator_guards::DiscriminatorGuardsAccount::try_unpack(data) {
@@ -83,10 +90,15 @@ fn drive(data: &[u8], accounts: &[shipstern_core::Pubkey], seen: &mut Outcomes) 
 /// The same, for the IDL whose account arms all have a real byte window.
 ///
 fn drive_truncation(data: &[u8], seen: &mut Outcomes) {
-    if truncation_guards::resolve_instruction_default(&[], data, &path()).is_ok() {
-        seen.ix_ok += 1;
-    } else {
-        seen.ix_err += 1;
+    match truncation_guards::resolve_instruction_default(&[], data, &path()) {
+        Ok(parsed) => {
+            seen.ix_ok += 1;
+            seen.ix_arms.insert(match parsed.instruction {
+                truncation_guards::instruction::Instruction::AlphaIx { .. } => "AlphaIx",
+                truncation_guards::instruction::Instruction::BetaIx { .. } => "BetaIx",
+            });
+        },
+        Err(_) => seen.ix_err += 1,
     }
 
     match truncation_guards::TruncationGuardsAccount::try_unpack(data) {
@@ -115,6 +127,15 @@ fn valid_late_window() -> Vec<u8> {
 
     data.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
     data.push(1);
+
+    data
+}
+
+/// A buffer matching `alphaIx`: its 8-byte discriminator, then a u64 body.
+fn valid_alpha_ix() -> Vec<u8> {
+    let mut data = truncation_guards::Instructions::ALPHA_IX_DISCRIMINATOR.to_vec();
+
+    data.extend_from_slice(&42_u64.to_le_bytes());
 
     data
 }
@@ -199,29 +220,48 @@ fn account_windows_are_truncated_without_panicking() {
 }
 
 ///
-/// Trailing bytes past the described layout must not panic.
+/// Trailing bytes past the described layout must not panic, and must land on a
+/// known arm.
 ///
-/// This asserts only that the parser stays total. Whether it *rejects* the extra
-/// bytes is a separate question, pinned by `trailing_bytes_are_accepted_today`.
+/// Whether field-discriminated arms *reject* the extra bytes is pinned by
+/// `trailing_bytes_are_accepted_today`; this checks every size of the overflow.
 ///
 #[test]
 fn oversized_buffers_never_panic() {
-    let valid = valid_sized_only();
-
-    let mut seen = Outcomes::default();
+    let mut guards = Outcomes::default();
+    let mut windows = Outcomes::default();
 
     for extra in [1_usize, 2, 7, 64, 1024, 8192] {
-        let mut data = valid.clone();
+        let tail = std::iter::repeat_n(0xff_u8, extra);
 
-        data.extend(std::iter::repeat_n(0xff_u8, extra));
+        drive(
+            &[valid_sized_only(), tail.clone().collect()].concat(),
+            &[],
+            &mut guards,
+        );
 
-        drive(&data, &[], &mut seen);
+        drive_truncation(
+            &[valid_wide_window(), tail.clone().collect()].concat(),
+            &mut windows,
+        );
+        drive_truncation(&[valid_alpha_ix(), tail.collect()].concat(), &mut windows);
     }
 
+    // `sizedOnly` matches on exact length only, so the oversized buffer falls
+    // through to the zero-width `emptyDiscriminator` arm, which matches anything.
+    assert_eq!(guards.acct_arms, ["EmptyDiscriminator"].into());
+    assert_eq!(guards.acct_err, 0, "{guards:?}");
     assert_eq!(
-        seen.ix_ok + seen.ix_err,
-        6,
-        "every oversized buffer must reach the instruction parser: {seen:?}",
+        guards.ix_ok, 0,
+        "no oversized buffer carries an instruction discriminator: {guards:?}"
+    );
+
+    // Field-discriminated arms read their prefix and ignore the rest.
+    assert_eq!(windows.acct_arms, ["WideWindow"].into(), "{windows:?}");
+    assert_eq!(windows.ix_arms, ["AlphaIx"].into(), "{windows:?}");
+    assert_eq!(
+        windows.ix_ok, 6,
+        "every oversized alphaIx must decode: {windows:?}"
     );
 }
 
@@ -233,29 +273,66 @@ fn garbage_buffers_never_panic() {
     let mut rng = Rng(0x5eed_1234_abcd_0001);
 
     let mut seen = Outcomes::default();
+    let mut primed_seen = Outcomes::default();
 
-    let disc = discriminator_guards::Instructions::WELL_FORMED_IX_DISCRIMINATOR;
-    let offset = discriminator_guards::Instructions::WELL_FORMED_IX_DISCRIMINATOR_OFFSET;
+    let alpha = truncation_guards::Instructions::ALPHA_IX_DISCRIMINATOR;
 
     for len in 0..=72_usize {
         for _ in 0..32 {
             drive(&rng.fill(len), &[], &mut seen);
+            drive_truncation(&rng.fill(len), &mut seen);
 
-            // Uniformly random bytes satisfy a 4-byte discriminator with probability
-            // 2^-32, so without priming this loop never reaches the body decoder and
-            // the tally proves only that the first compare rejected everything.
-            let mut primed = vec![0_u8; offset];
+            // Uniformly random bytes satisfy an 8-byte discriminator with probability
+            // 2^-64, so without priming no random buffer reaches a body decoder.
+            // `alphaIx` has a u64 body: a primed buffer decodes exactly when at
+            // least 8 body bytes follow, and is rejected otherwise.
+            let primed = [alpha, &rng.fill(len)[..]].concat();
 
-            primed.extend_from_slice(disc);
-            primed.extend_from_slice(&rng.fill(len));
-
-            drive(&primed, &[], &mut seen);
+            drive_truncation(&primed, &mut primed_seen);
         }
     }
 
+    assert_eq!(primed_seen.ix_arms, ["AlphaIx"].into(), "{primed_seen:?}");
+    assert_eq!(
+        primed_seen.ix_ok,
+        65 * 32,
+        "bodies of 8..=72 bytes decode: {primed_seen:?}"
+    );
+    assert_eq!(
+        primed_seen.ix_err,
+        8 * 32,
+        "bodies of 0..8 bytes are rejected: {primed_seen:?}"
+    );
+}
+
+///
+/// An instruction whose discriminator matches but whose body is cut short is
+/// rejected with a decode error, not reported as an unknown instruction.
+///
+#[test]
+fn truncated_instruction_body_is_a_decode_error() {
+    let valid = valid_alpha_ix();
+    let window = truncation_guards::Instructions::ALPHA_IX_DISCRIMINATOR.len();
+
+    for len in window..valid.len() {
+        let err = truncation_guards::resolve_instruction_default(&[], &valid[..len], &path())
+            .expect_err("a short body must not decode");
+
+        assert!(
+            matches!(err, shipstern_core::ParseError::Other(_)),
+            "{len} bytes: expected a decode error, got {err:?}",
+        );
+    }
+
+    let parsed = truncation_guards::resolve_instruction_default(&[], &valid, &path())
+        .expect("the full body decodes");
+
     assert!(
-        seen.ix_ok >= 73 * 32,
-        "priming with a valid discriminator did not reach the decoder: {seen:?}",
+        matches!(
+            parsed.instruction,
+            truncation_guards::instruction::Instruction::AlphaIx { ref args, .. } if args.amount == 42
+        ),
+        "{parsed:?}",
     );
 }
 
@@ -300,36 +377,59 @@ fn short_account_vectors_never_panic() {
 }
 
 ///
-/// Trailing bytes are accepted, not rejected: arms decode with
-/// `deserialize(&mut &data[..])`, which reads only the prefix it needs. This
-/// pins existing behaviour so a move to canonical decoding is deliberate.
+/// Field-discriminated arms accept trailing bytes: they decode with
+/// `deserialize(&mut &data[..])`, which reads only the prefix it needs. Size
+/// arms do not, because they match on the exact length. This pins existing
+/// behaviour so a move to canonical decoding is deliberate.
 ///
 #[test]
 fn trailing_bytes_are_accepted_today() {
-    let mut data = valid_sized_only();
+    let parse_account = |data: &[u8]| {
+        truncation_guards::TruncationGuardsAccount::try_unpack(data)
+            .map(|parsed| parsed.account)
+            .expect("wideWindow buffer must parse")
+    };
+
+    let exact = parse_account(&valid_wide_window());
 
     assert!(
-        discriminator_guards::DiscriminatorGuardsAccount::try_unpack(&data).is_ok(),
-        "the exact-length buffer must parse, or this test proves nothing",
+        matches!(exact, truncation_guards::account::Account::WideWindow(ref w) if w.amount == 42),
+        "the exact-length buffer must parse, or this test proves nothing: {exact:?}",
     );
 
-    data.extend_from_slice(&[0xff; 8]);
+    let padded = parse_account(&[valid_wide_window(), vec![0xff; 8]].concat());
 
-    assert!(
-        discriminator_guards::DiscriminatorGuardsAccount::try_unpack(&data).is_ok(),
-        "trailing bytes are currently accepted; update this test if that changes",
+    assert_eq!(
+        padded, exact,
+        "trailing bytes are currently ignored; update this test if that changes"
     );
 
-    let disc = discriminator_guards::Instructions::WELL_FORMED_IX_DISCRIMINATOR;
-    let offset = discriminator_guards::Instructions::WELL_FORMED_IX_DISCRIMINATOR_OFFSET;
-
-    let mut ix = vec![0_u8; offset];
-
-    ix.extend_from_slice(disc);
-    ix.extend_from_slice(&[0xaa; 16]);
+    let ix = truncation_guards::resolve_instruction_default(
+        &[],
+        &[valid_alpha_ix(), vec![0xaa; 16]].concat(),
+        &path(),
+    )
+    .expect("instruction decoding ignores trailing bytes the same way");
 
     assert!(
-        discriminator_guards::resolve_instruction_default(&[], &ix, &path()).is_ok(),
-        "instruction decoding ignores trailing bytes the same way",
+        matches!(
+            ix.instruction,
+            truncation_guards::instruction::Instruction::AlphaIx { ref args, .. } if args.amount == 42
+        ),
+        "{ix:?}",
+    );
+
+    // A size discriminator is exact: one extra byte and the buffer is no longer
+    // `sizedOnly`. It falls through to the zero-width arm, which takes byte 0.
+    let sized = [valid_sized_only(), vec![0xff]].concat();
+    let parsed = discriminator_guards::DiscriminatorGuardsAccount::try_unpack(&sized)
+        .expect("the zero-width arm matches any non-empty buffer");
+
+    assert!(
+        matches!(
+            parsed.account,
+            discriminator_guards::account::Account::EmptyDiscriminator(ref e) if e.flag == 7
+        ),
+        "{parsed:?}",
     );
 }

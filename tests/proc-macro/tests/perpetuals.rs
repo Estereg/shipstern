@@ -429,8 +429,9 @@ async fn proto_round_trip_native_u8_fields() {
 /// Proto encode → decode round-trip for instruction dispatch (oneof wrapper).
 ///
 /// The `Instructions` struct uses a manual `prost::Message` impl that delegates
-/// to the manual `prost::Oneof`-style impl on the enum. This test verifies the
-/// full chain works correctly.
+/// to the manual `prost::Oneof`-style impl on the enum. The bytes must decode
+/// back to the original value through the generated type, and must also decode
+/// against `PROTOBUF_SCHEMA` into the same oneof field.
 ///
 #[tokio::test]
 async fn proto_round_trip_instruction() {
@@ -443,18 +444,44 @@ async fn proto_round_trip_instruction() {
 
     let original = ixs
         .iter()
-        .find_map(|ix| ix.as_ref())
-        .expect("no instruction found");
+        .flatten()
+        .find(|ix| {
+            matches!(
+                ix.instruction,
+                perpetuals::instruction::Instruction::BorrowFromCustody { .. }
+            )
+        })
+        .expect("no BorrowFromCustody instruction found");
 
-    // Encode to proto bytes.
-    let mut buf = Vec::new();
+    let buf = original.encode_to_vec();
 
-    original.encode(&mut buf).expect("proto encode failed");
-
-    assert!(!buf.is_empty(), "encoded bytes should not be empty");
-
-    // Verify encoded_len matches actual output size.
     assert_eq!(original.encoded_len(), buf.len());
+
+    // `Instructions` has no `Default`, so decode into a value holding another
+    // variant: the decoded oneof must replace it entirely.
+    let mut decoded = perpetuals::Instructions {
+        instruction: perpetuals::instruction::Instruction::SetTokenLedger {
+            accounts: Default::default(),
+            args: Default::default(),
+        },
+    };
+
+    decoded.merge(buf.as_slice()).expect("proto decode failed");
+
+    assert_eq!(&decoded, original);
+
+    let dynamic = shipstern_test_utils::decode_with_schema(
+        perpetuals::PROTOBUF_SCHEMA,
+        "perpetuals.Instructions",
+        &buf,
+    );
+
+    let fields: Vec<_> = dynamic
+        .fields()
+        .map(|(f, _)| (f.name().to_owned(), f.number()))
+        .collect();
+
+    assert_eq!(fields, [("borrow_from_custody".to_owned(), 53)]);
 }
 
 #[test]

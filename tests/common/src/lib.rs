@@ -7,7 +7,9 @@ pub fn p(s: &str) -> Pubkey { s.parse().unwrap() }
 
 /// Validate that a protobuf schema string is syntactically correct by running `protoc`.
 ///
-/// Skipped when `protoc` is not found on `$PATH` or when the `SKIP_PROTOC` env var is set.
+/// Skipped when the `SKIP_PROTOC` env var is set. When `protoc` is not on `$PATH`
+/// the check panics if the `CI` env var is set, and otherwise is skipped with a
+/// warning written straight to stderr, so `cargo test` shows it.
 ///
 /// Each invocation uses a unique temp directory to avoid races when tests run
 /// in parallel.
@@ -16,17 +18,32 @@ pub fn p(s: &str) -> Pubkey { s.parse().unwrap() }
 /// SKIP_PROTOC=1 cargo test          # skip protoc validation
 /// ```
 pub fn check_protobuf_format(schema: &str) {
-    if std::env::var("SKIP_PROTOC").is_ok() {
+    if std::env::var_os("SKIP_PROTOC").is_some() {
         return;
     }
 
-    let Ok(output) = Command::new("protoc").arg("--version").output() else {
-        eprintln!("protoc not found — skipping proto schema validation");
-        return;
-    };
+    let protoc_works = Command::new("protoc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
 
-    if !output.status.success() {
-        eprintln!("protoc not working — skipping proto schema validation");
+    if !protoc_works {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "protoc is not on PATH, so the proto schema cannot be validated; install protoc \
+             (apt-get install protobuf-compiler) or set SKIP_PROTOC=1"
+        );
+
+        static WARN: std::sync::Once = std::sync::Once::new();
+
+        WARN.call_once(|| {
+            // `eprintln!` is captured by the test harness; a direct write is not.
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: protoc not found on PATH, proto schema validation is SKIPPED"
+            );
+        });
+
         return;
     }
 
@@ -59,4 +76,25 @@ pub fn normalize_protobuf_schema_for_snapshot(schema: &str) -> String {
         .map(|line| line.trim_end_matches([' ', '\t']))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Decode `bytes` as the message `name` (fully qualified, e.g. `program.Instructions`)
+/// using only the schema text, the way a Schema Registry consumer does.
+///
+/// Panics if the schema does not parse or resolve, if `name` is missing, or if the
+/// bytes do not decode against it.
+pub fn decode_with_schema(schema: &str, name: &str, bytes: &[u8]) -> prost_reflect::DynamicMessage {
+    let file = protox_parse::parse("schema.proto", schema).expect("schema parse failed");
+
+    let mut pool = prost_reflect::DescriptorPool::new();
+
+    pool.add_file_descriptor_proto(file)
+        .expect("schema does not resolve");
+
+    let descriptor = pool
+        .get_message_by_name(name)
+        .unwrap_or_else(|| panic!("message {name} missing from schema"));
+
+    prost_reflect::DynamicMessage::decode(descriptor, bytes)
+        .expect("bytes do not decode against the schema")
 }

@@ -103,6 +103,51 @@ async fn parse_buy_ix() {
 
     assert_eq!(buy_accounts, &expected.accounts);
     assert_eq!(buy_args, &expected.args);
+
+    // This fixture IDL declares `OptionBool` with no fields, a limitation of the
+    // fixture (on chain it wraps a bool). So the parser consumes 16 of the 17
+    // argument bytes, and the `track_volume` byte is left unread.
+    let data = buy_ix_data().await;
+
+    assert_eq!(data.len(), 25);
+    assert_eq!(
+        borsh::to_vec(buy_args).unwrap(),
+        data[8..24],
+        "bytes the parser consumed"
+    );
+    assert_eq!(
+        data[24..],
+        [0],
+        "trailing track_volume byte the parser drops"
+    );
+}
+
+/// Raw data of the one `Buy` instruction in the `3tkx…` fixture.
+async fn buy_ix_data() -> Vec<u8> {
+    let fixture = match shipstern_mock::load_fixture(
+        "3tkxRjNDfth6NxXpYbbLKmPkPYyAD4jjXfNnDCYtCKSPN2zSpJXT29reowKtFKz1puY1fHmBFVAskkK2A7o8cZgJ",
+        &pump_fun::InstructionParser,
+    )
+    .await
+    .unwrap()
+    {
+        shipstern_mock::FixtureData::Instructions(fixture) => fixture,
+        _ => panic!("expected an instruction fixture"),
+    };
+
+    let mut buys = fixture.instructions.iter().filter(|ix| {
+        ix.data
+            .starts_with(pump_fun::Instructions::BUY_DISCRIMINATOR)
+    });
+
+    let buy = buys.next().expect("no Buy in the fixture");
+
+    assert!(
+        buys.next().is_none(),
+        "expected exactly one Buy in the fixture"
+    );
+
+    buy.data.clone()
 }
 
 #[test]
@@ -302,9 +347,36 @@ fn every_instruction_const_is_recognised_by_the_matcher() {
         ),
     ];
 
+    // Each entry names a constant, so the list compiles only if those constants
+    // exist. Comparing the names with the IDL catches an instruction left out.
+    let idl: serde_json::Value =
+        serde_json::from_str(include_str!("../../idls/pump_fun.json")).unwrap();
+
+    let mut from_idl: Vec<String> = idl["program"]["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ix| {
+            let name = ix["name"].as_str().unwrap();
+
+            name.chars()
+                .flat_map(|c| {
+                    let sep = c.is_ascii_uppercase().then_some('_');
+
+                    sep.into_iter()
+                        .chain(std::iter::once(c.to_ascii_uppercase()))
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut listed: Vec<String> = all.iter().map(|(_, _, name)| name.to_string()).collect();
+
+    from_idl.sort();
+    listed.sort();
+
     assert_eq!(
-        all.len(),
-        29,
+        listed, from_idl,
         "every pump_fun instruction should expose a constant"
     );
 
@@ -409,34 +481,35 @@ fn hostile_buffers_never_panic() {
         .map(|_| Pubkey::new(rng.fill(32).try_into().expect("32 bytes")))
         .collect();
 
-    let disc = pump_fun::Instructions::BUY_DISCRIMINATOR;
+    let ix_disc = pump_fun::Instructions::BUY_DISCRIMINATOR;
+    let account_disc = pump_fun::BondingCurve::DISCRIMINATOR;
 
-    let mut reached = 0_usize;
+    let mut ix_reached = 0_usize;
+    let mut account_reached = 0_usize;
 
     for len in 0..=96_usize {
         let garbage = rng.fill(len);
 
         // A random buffer satisfies an 8-byte discriminator with probability 2^-64,
-        // so half the corpus is primed with a real one to get past the first compare.
-        let mut primed = disc.to_vec();
+        // so most of the corpus is primed with a real one to get past the first compare.
+        let primed_ix = [ix_disc, &garbage[..]].concat();
+        let primed_account = [account_disc, &garbage[..]].concat();
 
-        primed.extend_from_slice(&garbage);
-
-        for data in [&garbage, &primed] {
+        for data in [&garbage, &primed_ix, &primed_account] {
             for n in [0_usize, 1, 8, accounts.len()] {
                 if pump_fun::resolve_instruction_default(&accounts[..n], data, &path).is_ok() {
-                    reached += 1;
+                    ix_reached += 1;
                 }
             }
 
             if pump_fun::PumpFunAccount::try_unpack(data).is_ok() {
-                reached += 1;
+                account_reached += 1;
             }
         }
     }
 
-    assert!(
-        reached > 0,
-        "no buffer reached a decoder, so this corpus proves nothing about truncation",
-    );
+    // Both decoders must accept the long primed buffers, or the short ones prove
+    // nothing about truncation.
+    assert!(ix_reached > 0, "no buffer reached the instruction decoder");
+    assert!(account_reached > 0, "no buffer reached the account decoder");
 }
