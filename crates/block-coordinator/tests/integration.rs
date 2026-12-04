@@ -274,6 +274,24 @@ impl TestHarness {
         AccountFlushAssertion(acct_slot)
     }
 
+    ///
+    /// Wait until the coordinator has taken every message sent so far. The test runtime has one
+    /// thread, so the coordinator has also applied them: it only yields between messages or on a
+    /// full output channel.
+    ///
+    async fn input_processed(&self) {
+        let drained = async {
+            while self.input_tx.capacity() < self.input_tx.max_capacity()
+                || self.parsed_tx.capacity() < self.parsed_tx.max_capacity()
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), drained)
+            .await
+            .expect("coordinator must read its input");
+    }
+
     async fn expect_no_flush(&mut self) {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(self.output_rx.try_recv().is_err(), "Unexpected flush");
@@ -2254,6 +2272,30 @@ async fn second_death_drops_the_held_repair_bank() {
     harness.expect_flush(101).await.parent(99).empty();
 }
 
+/// Replay bank 12 has no records when the second death kills it. Its record arrives after, on the
+/// parsed channel, and must not hold slot 100 open in front of a successor that skips it.
+#[tokio::test]
+async fn late_record_of_a_bank_killed_by_a_second_death_does_not_block() {
+    let mut harness = TestHarness::spawn();
+    flush_slot_99(&mut harness).await;
+    kill_slot_100_twice(&harness).await;
+    harness.input_processed().await;
+
+    harness
+        .parsed_tx
+        .send(CoordinatorMessage::InstructionParsed {
+            slot: 100,
+            bank_id: 12,
+            key: InstructionRecordSortKey::new(0, vec![0]),
+            record: "late".to_string(),
+        })
+        .await
+        .unwrap();
+
+    harness.slot(101).parent(99).empty().await.confirm().await;
+    harness.expect_flush(101).await.parent(99).empty();
+}
+
 /// After the second death, repair bank 13 confirms before its BlockMeta and its child confirms
 /// first. Dropping bank 11 must not mark slot 100 dead again, or the child flushes past bank 13.
 #[tokio::test]
@@ -2469,6 +2511,66 @@ async fn commitments_that_never_flush_stop_coordinator() {
                 slot,
                 slot - 1,
                 SlotStatus::SlotConfirmed,
+            ))))
+            .await;
+        tokio::task::yield_now().await;
+    }
+    assert_stopped_behind(harness.expect_stopped().await, 100);
+}
+
+///
+/// Accounts commit at finalized, 12 slots behind, and the stream starts at slot 100. Until slot
+/// 100 finalizes, the stream holds up to 13 of its own banks and also sends finality for the 12
+/// slots before it. Those never get a block, so they must not use up the limit of 16.
+///
+#[tokio::test]
+async fn finality_of_slots_before_the_stream_does_not_use_up_the_pending_limit() {
+    const LAG: u64 = 12;
+    let mut harness =
+        TestHarness::spawn_with_limit(true, AccountCommitAt::Finalized, TEST_PENDING_LIMIT);
+
+    for slot in 100..=130 {
+        harness.slot(slot).empty().await.confirm().await;
+        harness.expect_flush(slot).await.empty();
+
+        let finalized = slot - LAG;
+        send_to_bank(
+            &harness,
+            make_slot_update(finalized, finalized - 1, SlotStatus::SlotFinalized),
+            finalized,
+        )
+        .await;
+        if finalized >= 100 {
+            harness.expect_account_flush(finalized).await;
+        }
+    }
+    harness.input_processed().await;
+    assert!(!harness.coordinator.is_finished());
+}
+
+/// Finality keeps coming for slots below the one block the stream showed. None of them can
+/// flush, and they are still bounded, so the coordinator stops instead of growing.
+#[tokio::test]
+async fn endless_finality_before_the_stream_stops_coordinator() {
+    let harness =
+        TestHarness::spawn_with_limit(true, AccountCommitAt::Finalized, TEST_PENDING_LIMIT);
+    send_to_bank(
+        &harness,
+        make_slot_update(1000, 999, SlotStatus::SlotCreatedBank),
+        1000,
+    )
+    .await;
+
+    for slot in 100..100 + 4 * TEST_PENDING_LIMIT as u64 {
+        if harness.coordinator.is_finished() {
+            break;
+        }
+        let _ = harness
+            .input_tx
+            .send(CoordinatorInput::GeyserUpdate(Box::new(make_slot_update(
+                slot,
+                slot - 1,
+                SlotStatus::SlotFinalized,
             ))))
             .await;
         tokio::task::yield_now().await;

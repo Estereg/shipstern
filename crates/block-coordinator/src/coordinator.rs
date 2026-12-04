@@ -47,6 +47,9 @@ pub struct BlockMachineCoordinator<R> {
     created_at_startup: HashSet<BankKey>,
     /// Which bank of each slot is committed, by its own status or a child's parent blockhash.
     commitments: Commitments,
+    /// First slot that flushed on either drain; commitments for slots strictly below it can never
+    /// flush, so they are pruned even while the slower account drain is still waiting on this slot.
+    first_flushed_slot: Option<Slot>,
 }
 
 ///
@@ -98,6 +101,7 @@ impl<R: Send + 'static> BlockMachineCoordinator<R> {
             short_banks: BTreeMap::new(),
             created_at_startup: HashSet::new(),
             commitments: Commitments::default(),
+            first_flushed_slot: None,
         }
     }
 
@@ -197,16 +201,20 @@ impl<R: Send + 'static> BlockMachineCoordinator<R> {
 
             // The state drops a bank's buffer when the bank can no longer flush.
             self.short_banks.retain(|&key, _| self.state.has_bank(key));
-            if let Some(through) = self.state.flushed_through() {
-                self.commitments.prune_through(through);
-            }
-            if self.state.last_flushed_slot().is_some() {
+            if let Some(slot) = self.state.last_flushed_slot() {
+                self.first_flushed_slot.get_or_insert(slot);
                 self.created_at_startup = HashSet::new();
             }
+            let commitment_frontier = self
+                .state
+                .flushed_through()
+                .or_else(|| self.first_flushed_slot.and_then(|s| s.checked_sub(1)));
+            if let Some(through) = commitment_frontier {
+                self.commitments.prune_through(through);
+            }
 
-            let (unflushed, oldest_unflushed) = self
-                .commitments
-                .unflushed(self.state.flushed_through(), |key| {
+            let (unflushed, oldest_unflushed) =
+                self.commitments.unflushed(commitment_frontier, |key| {
                     self.state.is_invalidated_bank(key)
                 });
             let pending = self.state.pending_bank_count().max(unflushed);
@@ -532,15 +540,24 @@ impl<R: Send + 'static> BlockMachineCoordinator<R> {
 
         // Block machine 0.11 reports a slot's death only once. A later death, of a repair bank,
         // still discards the slot's banks inside it, so discard them here too, or they stay pending.
+        // A bank with nothing in the state yet is discarded as well: its records can still be on
+        // the parsed channel, and nothing else would ever drop them.
         // Drop only the banks: marking the slot dead again would let a child flush past the next
         // repair before its BlockMeta.
         if let Some(slot) = dead_slot
             && !dead_slot_reported
         {
-            let dropped: Vec<BankKey> = self
+            let seen = self
+                .bank_slots
+                .iter()
+                .flatten()
+                .filter(|&(_, &bank_slot)| bank_slot == slot)
+                .map(|(&bank_id, _)| BankKey::new(slot, bank_id));
+            let dropped: BTreeSet<BankKey> = self
                 .state
                 .banks_of(slot)
                 .into_iter()
+                .chain(seen)
                 .filter(|key| !self.wrapper.sm.is_bank_trackable(key.bank_id))
                 .collect();
             events.extend(
