@@ -101,8 +101,10 @@ pub mod fee_type {
     #[shipstern(oneof)]
     #[derive(Clone, PartialEq)]
     pub enum Value {
+        #[hint(tag = 2)]
         Fee(super::Fee),
 
+        #[hint(tag = 3)]
         ReferralBps(u32),
     }
 }
@@ -144,7 +146,7 @@ pub struct InitializeInstruction {
 pub struct AddValidatorToPoolAccounts {
     pub stake_pool: Pubkey,
     pub staker: Pubkey,
-    pub funder: Pubkey,
+    pub reserve_stake: Pubkey,
     pub stake_pool_withdraw: Pubkey,
     pub validator_list: Pubkey,
     pub stake: Pubkey,

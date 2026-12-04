@@ -89,7 +89,7 @@ impl InstructionParser {
                     accounts: AddValidatorToPoolAccounts {
                         stake_pool: crate::Pubkey::new(ix.accounts[0].into_bytes()),
                         staker: crate::Pubkey::new(ix.accounts[1].into_bytes()),
-                        funder: crate::Pubkey::new(ix.accounts[2].into_bytes()),
+                        reserve_stake: crate::Pubkey::new(ix.accounts[2].into_bytes()),
                         stake_pool_withdraw: crate::Pubkey::new(ix.accounts[3].into_bytes()),
                         validator_list: crate::Pubkey::new(ix.accounts[4].into_bytes()),
                         stake: crate::Pubkey::new(ix.accounts[5].into_bytes()),
@@ -778,5 +778,78 @@ mod tests {
     #[test]
     fn update_validator_list_balance_rejects_unpaired_trailing_account() {
         assert!(InstructionParser::parse_impl(&update_ix(10)).is_err());
+    }
+
+    /// Parses an instruction made by one of the `spl_stake_pool::instruction` builders.
+    fn parse_built(
+        accounts: impl IntoIterator<Item = [u8; 32]>,
+        data: Vec<u8>,
+    ) -> StakePoolProgram {
+        InstructionParser::parse_impl(&InstructionUpdate {
+            program: spl_stake_pool::id().to_bytes().into(),
+            accounts: accounts.into_iter().map(Into::into).collect(),
+            data,
+            shared: Arc::new(InstructionShared::default()),
+            inner: Vec::new(),
+            path: Path::new_single(0),
+            log_range: 0..0,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn add_validator_to_pool_names_the_reserve_stake_account() {
+        let ix = spl_stake_pool::instruction::add_validator_to_pool(
+            &spl_stake_pool::id(),
+            &[1; 32].into(),
+            &[2; 32].into(),
+            &[3; 32].into(),
+            &[4; 32].into(),
+            &[5; 32].into(),
+            &[6; 32].into(),
+            &[7; 32].into(),
+            None,
+        );
+        let parsed = parse_built(ix.accounts.iter().map(|a| a.pubkey.to_bytes()), ix.data);
+
+        let Some(stake_pool_program::Instruction::AddValidatorToPool(ix)) = parsed.instruction
+        else {
+            panic!("Invalid Instruction");
+        };
+
+        assert_eq!(ix.accounts.staker, key(2));
+        assert_eq!(ix.accounts.reserve_stake, key(3));
+        assert_eq!(ix.accounts.stake_pool_withdraw, key(4));
+    }
+
+    /// Both payload shapes of a fee type must survive an encode and decode round trip.
+    #[cfg(feature = "proto")]
+    #[test]
+    fn set_fee_round_trips_through_protobuf() {
+        use prost::Message;
+        use spl_stake_pool::state::{Fee, FeeType as SplFeeType};
+
+        let fees = [
+            SplFeeType::Epoch(Fee {
+                numerator: 3,
+                denominator: 100,
+            }),
+            SplFeeType::SolReferral(7),
+        ];
+
+        for fee in fees {
+            let ix = spl_stake_pool::instruction::set_fee(
+                &spl_stake_pool::id(),
+                &[1; 32].into(),
+                &[2; 32].into(),
+                fee,
+            );
+            let parsed = parse_built(ix.accounts.iter().map(|a| a.pubkey.to_bytes()), ix.data);
+
+            let decoded = StakePoolProgram::decode(parsed.encode_to_vec().as_slice())
+                .unwrap_or_else(|e| panic!("{parsed:?} does not decode: {e}"));
+
+            assert_eq!(decoded, parsed);
+        }
     }
 }

@@ -5,7 +5,8 @@ use shipstern_core::{
 };
 use shipstern_parser::{check_min_accounts_req, Error, Result, ResultExt};
 use shipstern_spl_token_parser::{
-    InstructionParser as TokenProgramInstructionParser, SetAuthorityAccounts,
+    GetAccountDataSizeAccounts, InstructionParser as TokenProgramInstructionParser,
+    SetAuthorityAccounts,
 };
 use spl_token_2022::instruction::TokenInstruction as SplTokenInstruction;
 use spl_token_group_interface::instruction::TokenGroupInstruction as SplTokenGroupInstruction;
@@ -18,7 +19,7 @@ use crate::{
         ScaledUiAmountIx, TokenGroupIx, TokenMetadataIx, TransferFeeIx,
     },
     instructions::{
-        CreateNativeMintAccounts, InitializeMintCloseAuthorityAccounts,
+        CreateNativeMintAccounts, GetAccountDataSizeArgs, InitializeMintCloseAuthorityAccounts,
         InitializeMintCloseAuthorityArgs, InitializeNonTransferableMintAccounts,
         InitializePermanentDelegateAccounts, InitializePermanentDelegateArgs, ReallocateAccounts,
         ReallocateArgs, SetAuthorityArgs, WithdrawExcessLamportsAccounts,
@@ -360,6 +361,24 @@ impl InstructionParser {
                     )))
                 },
 
+                SplTokenInstruction::GetAccountDataSize { extension_types } => {
+                    check_min_accounts_req(accounts_len, 1)?;
+
+                    let accounts = GetAccountDataSizeAccounts {
+                        mint: crate::Pubkey::new(ix.accounts[0].0),
+                    };
+
+                    let args = GetAccountDataSizeArgs {
+                        extension_types: extension_types.into_iter().map(|t| t as u32).collect(),
+                    };
+
+                    Ok(envelope!(
+                        crate::instruction::Instruction::GetAccountDataSize(
+                            crate::instruction::GetAccountDataSize { accounts, args },
+                        )
+                    ))
+                },
+
                 SplTokenInstruction::InitializePermanentDelegate { delegate } => {
                     check_min_accounts_req(accounts_len, 1)?;
 
@@ -520,6 +539,7 @@ impl InstructionParser {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::ops::Mul;
 
@@ -1312,6 +1332,303 @@ mod tests {
             .parse(&update_from(&burn[0]))
             .await
             .is_err());
+    }
+
+    async fn parse_common(
+        ix: &solana_instruction::Instruction,
+    ) -> crate::extensions::CommonExtensionInstructions {
+        use crate::instruction::Instruction as Ix;
+
+        let parsed = InstructionParser.parse(&update_from(ix)).await.unwrap();
+
+        let common = match parsed.instruction.expect("empty instruction") {
+            Ix::DefaultAccountState(i) => i.instruction,
+            Ix::InterestBearingMint(i) => i.instruction,
+            Ix::MetadataPointer(i) => i.instruction,
+            Ix::GroupPointer(i) => i.instruction,
+            Ix::GroupMemberPointer(i) => i.instruction,
+            Ix::TransferHook(i) => i.instruction,
+            other => panic!("not a common extension instruction: {other:?}"),
+        };
+
+        common.expect("empty common extension instruction")
+    }
+
+    async fn parse_initialize_args(
+        ix: &solana_instruction::Instruction,
+    ) -> crate::extensions::common_extension_instructions::initialize::Args {
+        use crate::extensions::common_extension_instructions::Instruction as Ix;
+
+        let Some(Ix::Initialize(initialize)) = parse_common(ix).await.instruction else {
+            panic!("expected Initialize");
+        };
+
+        assert_eq!(initialize.accounts.mint, pk(1));
+
+        initialize.args.expect("Initialize without args")
+    }
+
+    async fn parse_update_args(
+        ix: &solana_instruction::Instruction,
+    ) -> crate::extensions::common_extension_instructions::update::Args {
+        use crate::extensions::common_extension_instructions::Instruction as Ix;
+
+        let Some(Ix::Update(update)) = parse_common(ix).await.instruction else {
+            panic!("expected Update");
+        };
+
+        assert_eq!(update.accounts.mint, pk(1));
+        assert_eq!(update.accounts.extension_authority, pk(2));
+
+        update.args.expect("Update without args")
+    }
+
+    #[tokio::test]
+    async fn default_account_state_instructions_keep_the_state() {
+        use spl_token_2022::{
+            extension::default_account_state::instruction as builder, state::AccountState,
+        };
+
+        use crate::extensions::{
+            common_extension_instructions::{initialize, update},
+            AccountState as State, DefaultAccountStateArgs,
+        };
+
+        let init = builder::initialize_default_account_state(
+            &spl_token_2022::ID,
+            &key(1),
+            &AccountState::Frozen,
+        )
+        .unwrap();
+        let update = builder::update_default_account_state(
+            &spl_token_2022::ID,
+            &key(1),
+            &key(2),
+            &[],
+            &AccountState::Initialized,
+        )
+        .unwrap();
+
+        assert_eq!(
+            parse_initialize_args(&init).await,
+            initialize::Args::DefaultAccountState(DefaultAccountStateArgs {
+                state: State::Frozen as i32,
+            }),
+        );
+        assert_eq!(
+            parse_update_args(&update).await,
+            update::Args::DefaultAccountState(DefaultAccountStateArgs {
+                state: State::Initialized as i32,
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn interest_bearing_mint_instructions_keep_the_rate() {
+        use spl_token_2022::extension::interest_bearing_mint::instruction as builder;
+
+        use crate::extensions::{
+            common_extension_instructions::{initialize, update},
+            InterestBearingMintInitializeArgs, InterestBearingMintUpdateRateArgs,
+        };
+
+        let init = builder::initialize(&spl_token_2022::ID, &key(1), Some(key(2)), -250).unwrap();
+        let update = builder::update_rate(&spl_token_2022::ID, &key(1), &key(2), &[], 500).unwrap();
+
+        assert_eq!(
+            parse_initialize_args(&init).await,
+            initialize::Args::InterestBearingMint(InterestBearingMintInitializeArgs {
+                rate_authority: Some(pk(2)),
+                rate: -250,
+            }),
+        );
+        assert_eq!(
+            parse_update_args(&update).await,
+            update::Args::InterestBearingMint(InterestBearingMintUpdateRateArgs { rate: 500 }),
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_pointer_instructions_keep_the_addresses() {
+        use spl_token_2022::extension::metadata_pointer::instruction as builder;
+
+        use crate::extensions::{
+            common_extension_instructions::{initialize, update},
+            MetadataPointerInitializeArgs, MetadataPointerUpdateArgs,
+        };
+
+        let init =
+            builder::initialize(&spl_token_2022::ID, &key(1), Some(key(2)), Some(key(3))).unwrap();
+        let update =
+            builder::update(&spl_token_2022::ID, &key(1), &key(2), &[], Some(key(4))).unwrap();
+        let clear = builder::update(&spl_token_2022::ID, &key(1), &key(2), &[], None).unwrap();
+
+        assert_eq!(
+            parse_initialize_args(&init).await,
+            initialize::Args::MetadataPointer(MetadataPointerInitializeArgs {
+                authority: Some(pk(2)),
+                metadata_address: Some(pk(3)),
+            }),
+        );
+        assert_eq!(
+            parse_update_args(&update).await,
+            update::Args::MetadataPointer(MetadataPointerUpdateArgs {
+                metadata_address: Some(pk(4)),
+            }),
+        );
+        assert_eq!(
+            parse_update_args(&clear).await,
+            update::Args::MetadataPointer(MetadataPointerUpdateArgs {
+                metadata_address: None,
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn group_pointer_instructions_keep_the_addresses() {
+        use spl_token_2022::extension::group_pointer::instruction as builder;
+
+        use crate::extensions::{
+            common_extension_instructions::{initialize, update},
+            GroupPointerInitializeArgs, GroupPointerUpdateArgs,
+        };
+
+        let init = builder::initialize(&spl_token_2022::ID, &key(1), None, Some(key(3))).unwrap();
+        let update =
+            builder::update(&spl_token_2022::ID, &key(1), &key(2), &[], Some(key(4))).unwrap();
+
+        assert_eq!(
+            parse_initialize_args(&init).await,
+            initialize::Args::GroupPointer(GroupPointerInitializeArgs {
+                authority: None,
+                group_address: Some(pk(3)),
+            }),
+        );
+        assert_eq!(
+            parse_update_args(&update).await,
+            update::Args::GroupPointer(GroupPointerUpdateArgs {
+                group_address: Some(pk(4)),
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn group_member_pointer_instructions_keep_the_addresses() {
+        use spl_token_2022::extension::group_member_pointer::instruction as builder;
+
+        use crate::extensions::{
+            common_extension_instructions::{initialize, update},
+            GroupMemberPointerInitializeArgs, GroupMemberPointerUpdateArgs,
+        };
+
+        let init =
+            builder::initialize(&spl_token_2022::ID, &key(1), Some(key(2)), Some(key(3))).unwrap();
+        let update =
+            builder::update(&spl_token_2022::ID, &key(1), &key(2), &[], Some(key(4))).unwrap();
+
+        assert_eq!(
+            parse_initialize_args(&init).await,
+            initialize::Args::GroupMemberPointer(GroupMemberPointerInitializeArgs {
+                authority: Some(pk(2)),
+                member_address: Some(pk(3)),
+            }),
+        );
+        assert_eq!(
+            parse_update_args(&update).await,
+            update::Args::GroupMemberPointer(GroupMemberPointerUpdateArgs {
+                member_address: Some(pk(4)),
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn transfer_hook_instructions_keep_the_program_id() {
+        use spl_token_2022::extension::transfer_hook::instruction as builder;
+
+        use crate::extensions::{
+            common_extension_instructions::{initialize, update},
+            TransferHookInitializeArgs, TransferHookUpdateArgs,
+        };
+
+        let init =
+            builder::initialize(&spl_token_2022::ID, &key(1), Some(key(2)), Some(key(3))).unwrap();
+        let update = builder::update(
+            &spl_token_2022::ID,
+            &key(1),
+            &key(2),
+            &[&key(5)],
+            Some(key(4)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            parse_initialize_args(&init).await,
+            initialize::Args::TransferHook(TransferHookInitializeArgs {
+                authority: Some(pk(2)),
+                program_id: Some(pk(3)),
+            }),
+        );
+        assert_eq!(
+            parse_update_args(&update).await,
+            update::Args::TransferHook(TransferHookUpdateArgs {
+                program_id: Some(pk(4)),
+            }),
+        );
+    }
+
+    /// Token-2022 rejects extension data of the wrong length, so it must not parse either.
+    #[tokio::test]
+    async fn common_extension_data_of_the_wrong_length_is_rejected() {
+        let mut short = spl_token_2022::extension::transfer_hook::instruction::update(
+            &spl_token_2022::ID,
+            &key(1),
+            &key(2),
+            &[],
+            Some(key(4)),
+        )
+        .unwrap();
+        short.data.pop();
+
+        let mut long = spl_token_2022::extension::default_account_state::instruction::update_default_account_state(
+            &spl_token_2022::ID,
+            &key(1),
+            &key(2),
+            &[],
+            &spl_token_2022::state::AccountState::Frozen,
+        )
+        .unwrap();
+        long.data.push(0);
+
+        for ix in [short, long] {
+            assert!(InstructionParser.parse(&update_from(&ix)).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn get_account_data_size_keeps_the_extension_types() {
+        use spl_token_2022::extension::ExtensionType;
+
+        let ix =
+            spl_token_2022::instruction::get_account_data_size(&spl_token_2022::ID, &key(1), &[
+                ExtensionType::TransferFeeAmount,
+                ExtensionType::CpiGuard,
+            ])
+            .unwrap();
+
+        let Some(crate::instruction::Instruction::GetAccountDataSize(parsed)) = InstructionParser
+            .parse(&update_from(&ix))
+            .await
+            .unwrap()
+            .instruction
+        else {
+            panic!("expected GetAccountDataSize");
+        };
+
+        assert_eq!(parsed.accounts.mint, pk(1));
+        assert_eq!(parsed.args.extension_types, vec![
+            ExtensionType::TransferFeeAmount as u32,
+            ExtensionType::CpiGuard as u32,
+        ],);
     }
 
     /// The newest oneof variant must survive an encode and decode round trip.

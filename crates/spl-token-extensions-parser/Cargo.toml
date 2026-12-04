@@ -31,6 +31,7 @@ borsh = { workspace = true }
 
 [dev-dependencies]
 shipstern-mock = { workspace = true }
+prost-types = { workspace = true }
 tokio.workspace = true
 solana-instruction = { workspace = true }
 solana-pubkey = { workspace = true }

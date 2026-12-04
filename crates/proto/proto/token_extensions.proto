@@ -38,6 +38,12 @@ enum ExtensionWithCommonInstruction {
   EXTENSION_WITH_COMMON_INSTRUCTION_TRANSFER_HOOK = 7;
 }
 
+enum AccountState {
+  ACCOUNT_STATE_UNINITIALIZED = 0;
+  ACCOUNT_STATE_INITIALIZED = 1;
+  ACCOUNT_STATE_FROZEN = 2;
+}
+
 // ── Account state ──────────────────────────────────────────────────
 
 message Mint {
@@ -113,12 +119,81 @@ message DisableAccounts {
   repeated shipstern.parser.token.PublicKey multisig_signers = 3;
 }
 
+message DefaultAccountStateArgs {
+  AccountState state = 1;
+}
+
+message InterestBearingMintInitializeArgs {
+  optional shipstern.parser.token.PublicKey rate_authority = 1;
+  // Interest rate in basis points.
+  int32 rate = 2;
+}
+
+message InterestBearingMintUpdateRateArgs {
+  // Interest rate in basis points.
+  int32 rate = 1;
+}
+
+message MetadataPointerInitializeArgs {
+  optional shipstern.parser.token.PublicKey authority = 1;
+  optional shipstern.parser.token.PublicKey metadata_address = 2;
+}
+
+message MetadataPointerUpdateArgs {
+  optional shipstern.parser.token.PublicKey metadata_address = 1;
+}
+
+message GroupPointerInitializeArgs {
+  optional shipstern.parser.token.PublicKey authority = 1;
+  optional shipstern.parser.token.PublicKey group_address = 2;
+}
+
+message GroupPointerUpdateArgs {
+  optional shipstern.parser.token.PublicKey group_address = 1;
+}
+
+message GroupMemberPointerInitializeArgs {
+  optional shipstern.parser.token.PublicKey authority = 1;
+  optional shipstern.parser.token.PublicKey member_address = 2;
+}
+
+message GroupMemberPointerUpdateArgs {
+  optional shipstern.parser.token.PublicKey member_address = 1;
+}
+
+message TransferHookInitializeArgs {
+  optional shipstern.parser.token.PublicKey authority = 1;
+  optional shipstern.parser.token.PublicKey program_id = 2;
+}
+
+message TransferHookUpdateArgs {
+  optional shipstern.parser.token.PublicKey program_id = 1;
+}
+
 message CommonExtensionInstructions {
   message Initialize {
     ExtInitializeAccounts accounts = 1;
+    // Set to the entry of the extension being initialized.
+    oneof args {
+      DefaultAccountStateArgs default_account_state = 2;
+      InterestBearingMintInitializeArgs interest_bearing_mint = 3;
+      MetadataPointerInitializeArgs metadata_pointer = 4;
+      GroupPointerInitializeArgs group_pointer = 5;
+      GroupMemberPointerInitializeArgs group_member_pointer = 6;
+      TransferHookInitializeArgs transfer_hook = 7;
+    }
   }
   message Update {
     UpdateAccounts accounts = 1;
+    // Set to the entry of the extension being updated.
+    oneof args {
+      DefaultAccountStateArgs default_account_state = 2;
+      InterestBearingMintUpdateRateArgs interest_bearing_mint = 3;
+      MetadataPointerUpdateArgs metadata_pointer = 4;
+      GroupPointerUpdateArgs group_pointer = 5;
+      GroupMemberPointerUpdateArgs group_member_pointer = 6;
+      TransferHookUpdateArgs transfer_hook = 7;
+    }
   }
   message Enable {
     EnableAccounts accounts = 1;
@@ -914,6 +989,10 @@ message SetAuthorityArgs {
   optional shipstern.parser.token.PublicKey new_authority = 2;
 }
 
+message GetAccountDataSizeArgs {
+  repeated uint32 extension_types = 1;
+}
+
 // ── Instruction wrappers ───────────────────────────────────────────
 
 message TokenProgramInstruction {
@@ -950,6 +1029,11 @@ message InitializePermanentDelegateInstruction {
 
 message WithdrawExcessLamportsInstruction {
   WithdrawExcessLamportsAccounts accounts = 1;
+}
+
+message GetAccountDataSizeInstruction {
+  shipstern.parser.token.GetAccountDataSizeAccounts accounts = 1;
+  GetAccountDataSizeArgs args = 2;
 }
 
 message TransferFeeInstruction {
@@ -1062,5 +1146,6 @@ message TokenExtensionProgram {
     ConfidentialMintBurnInstruction confidential_mint_burn = 24;
     PermissionedBurnInstruction permissioned_burn = 25;
     BatchInstruction batch = 26;
+    GetAccountDataSizeInstruction get_account_data_size = 27;
   }
 }

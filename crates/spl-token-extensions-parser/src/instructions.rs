@@ -1,5 +1,7 @@
 use shipstern_proc_macro::shipstern;
-use shipstern_spl_token_parser::{SetAuthorityAccounts, TokenProgram as BaseTokenProgram};
+use shipstern_spl_token_parser::{
+    GetAccountDataSizeAccounts, SetAuthorityAccounts, TokenProgram as BaseTokenProgram,
+};
 use spl_token_2022::{extension::ExtensionType, instruction::AuthorityType as SplAuthorityType};
 
 use super::{
@@ -46,6 +48,12 @@ pub struct ReallocateAccounts {
 #[shipstern]
 #[derive(Clone, PartialEq)]
 pub struct ReallocateArgs {
+    pub extension_types: Vec<u32>,
+}
+
+#[shipstern]
+#[derive(Clone, PartialEq)]
+pub struct GetAccountDataSizeArgs {
     pub extension_types: Vec<u32>,
 }
 
@@ -143,7 +151,7 @@ pub struct TokenExtensionProgram {
     #[hint(
         oneof = "instruction::Instruction",
         tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, \
-                23, 24, 25, 26"
+                23, 24, 25, 26, 27"
     )]
     pub instruction: Option<instruction::Instruction>,
 }
@@ -151,9 +159,9 @@ pub struct TokenExtensionProgram {
 pub mod instruction {
     use super::{
         shipstern, BaseTokenProgram, BatchEntry, CommonExtensionInstructions,
-        ConfidentialMintBurnIx, ConfidentialTransferFeeIx, ConfidentialTransferIx, PausableIx,
-        PermissionedBurnIx, ScaledUiAmountIx, SetAuthorityAccounts, TokenGroupIx, TokenMetadataIx,
-        TransferFeeIx,
+        ConfidentialMintBurnIx, ConfidentialTransferFeeIx, ConfidentialTransferIx,
+        GetAccountDataSizeAccounts, PausableIx, PermissionedBurnIx, ScaledUiAmountIx,
+        SetAuthorityAccounts, TokenGroupIx, TokenMetadataIx, TransferFeeIx,
     };
 
     #[shipstern]
@@ -317,6 +325,13 @@ pub mod instruction {
         pub remaining_accounts: Vec<crate::Pubkey>,
     }
 
+    #[shipstern]
+    #[derive(Clone, PartialEq)]
+    pub struct GetAccountDataSize {
+        pub accounts: GetAccountDataSizeAccounts,
+        pub args: super::GetAccountDataSizeArgs,
+    }
+
     #[shipstern(oneof)]
     #[derive(Clone, PartialEq)]
     pub enum Instruction {
@@ -346,6 +361,7 @@ pub mod instruction {
         ConfidentialMintBurn(ConfidentialMintBurn),
         PermissionedBurn(PermissionedBurn),
         Batch(Batch),
+        GetAccountDataSize(GetAccountDataSize),
     }
 }
 
