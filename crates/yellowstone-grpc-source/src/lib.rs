@@ -584,9 +584,9 @@ where
         request.from_slot = from_slot;
 
         // yellowstone-grpc before v16.2.0 keeps only the newest queued request, so an early
-        // filter update drops the replay. The resume filter brings data that ends the hold.
-        let mut hold_filter_updates =
-            mode == ReconnectMode::SlotResume && request.from_slot.is_some();
+        // filter update drops the replay, in every mode. In `SlotResume` the resume filter
+        // brings data that ends the hold; elsewhere only data that matches the filters does.
+        let mut hold_filter_updates = request.from_slot.is_some();
 
         let Some(opened) = unless_closed(&mut closed, open(request)).await else {
             break receiver_dropped();
@@ -1610,6 +1610,53 @@ mod tests {
         )
         .await;
         assert_eq!(released.updates.len(), 1);
+    }
+
+    /// A processed stream with a `from_slot`, and any stream with auto-reconnect off, runs with
+    /// `ReconnectMode::Off`. Its replay is at stake too, so the update waits for data that is not
+    /// a ping. With no `from_slot` there is no replay and nothing to wait for.
+    #[tokio::test]
+    async fn filter_update_waits_for_data_after_a_request_with_from_slot_without_resume() {
+        let off = || Setup {
+            mode: ReconnectMode::Off,
+            ..Setup::default()
+        };
+        let script = |items: Vec<SubscribeUpdate>| -> TimedScript {
+            vec![Ok(items
+                .into_iter()
+                .map(|item| (Duration::ZERO, Ok(item)))
+                .collect())]
+        };
+
+        let held = run_scripted_with(
+            "from-slot = 90",
+            3,
+            script(vec![ping()]),
+            Some(filters_owned_by(2)),
+            off(),
+        )
+        .await;
+        assert!(held.updates.is_empty());
+
+        let released = run_scripted_with(
+            "from-slot = 90",
+            3,
+            script(vec![ping(), slot_status(100, SlotStatus::SlotProcessed)]),
+            Some(filters_owned_by(2)),
+            off(),
+        )
+        .await;
+        assert_eq!(released.updates.len(), 1);
+
+        let from_the_tip = run_scripted_with(
+            "",
+            3,
+            script(vec![ping()]),
+            Some(filters_owned_by(2)),
+            off(),
+        )
+        .await;
+        assert_eq!(from_the_tip.updates.len(), 1);
     }
 
     /// A set published while the update is held must be on the request that replays.

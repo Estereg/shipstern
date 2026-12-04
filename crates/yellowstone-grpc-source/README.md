@@ -119,6 +119,13 @@ margin before catching up. A pipeline keeping pace sees the change almost at
 once. A returned `send` means the request was handed off, not that the
 subscription has changed.
 
+A request with a `from_slot` holds back filter updates until its replay starts,
+at any commitment and with `auto-reconnect` on or off. yellowstone-grpc before
+v16.2.0 keeps only the newest queued request, so an update sent earlier would
+drop the replay with no error. A ping does not end the hold. At processed, or
+with `auto-reconnect` off, only data that matches the filters ends it, so a
+replay that matches nothing keeps the update back.
+
 A set the server refuses, by exceeding its configured filter limits for
 example, comes back on the stream rather than on the sink, and it ends the run.
 Validate against the provider's limits before sending one, and read

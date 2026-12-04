@@ -27,6 +27,13 @@ use yellowstone_grpc_proto::{geyser::SubscribeRequest, tonic::Status};
 ///   but no `CreatedBank` or `Dead`. A dead slot comes as one of these statuses, with
 ///   `dead_error` set.
 ///
+/// Delivery is at most once across restarts. The source commits a slot to the persistent
+/// subscriber once that slot's updates are in the runtime's source channel, before any handler
+/// has run on them. On a stop, a signal or a crash, the runtime discards what is still queued,
+/// up to `sources_channel_size` updates plus those it was handling, and the next run resumes
+/// after the committed slots. So those updates are never handled. Handlers that must see every
+/// update need their own record of the last slot they finished.
+///
 #[derive(Debug)]
 pub struct YellowstoneFumaroleSource {
     config: FumaroleConfig,
@@ -49,6 +56,10 @@ impl From<ShipsternCompressionEncoding> for CompressionEncoding {
     }
 }
 
+/// The configuration for [`YellowstoneFumaroleSource`].
+///
+/// The persistent subscriber's progress is committed before handlers run, so a restart can
+/// skip the updates that were queued in the runtime. See [`YellowstoneFumaroleSource`].
 #[derive(Clone, Default, serde::Deserialize, clap::Args)]
 #[serde(rename_all = "kebab-case")]
 pub struct FumaroleConfig {
@@ -115,6 +126,15 @@ fn status_of(error: &(dyn std::error::Error + 'static)) -> Status {
     Status::internal(error.to_string())
 }
 
+/// Whether fumarole-client 0.9 accepts the service `version`. `subscribe_with_config` asserts
+/// that the minor number is at least 39 and ignores the major, so this does the same: a 1.0.0
+/// service would pass a (major, minor) check here and then panic the client.
+fn client_supports(version: &str) -> bool {
+    const SHARDED_DOWNLOAD_MINIMUM_MINOR_VERSION: u64 = 39;
+
+    semver::Version::parse(version).is_ok_and(|v| v.minor >= SHARDED_DOWNLOAD_MINIMUM_MINOR_VERSION)
+}
+
 impl FromConfig for YellowstoneFumaroleSource {
     type Config = FumaroleConfig;
 
@@ -141,14 +161,12 @@ impl SourceTrait for YellowstoneFumaroleSource {
             },
         };
 
-        // fumarole-client 0.9 panics below its SHARDED_DOWNLOAD_MINIMUM_MINOR_VERSION.
-        const MIN_SERVICE_MINOR_VERSION: u64 = 39;
         let version = fumarole_client
             .version()
             .await
             .map_err(ShipsternError::YellowstoneStatus)?
             .version;
-        if !semver::Version::parse(&version).is_ok_and(|v| v.minor >= MIN_SERVICE_MINOR_VERSION) {
+        if !client_supports(&version) {
             return Err(ShipsternError::Other(
                 format!("Fumarole service version {version} is not supported").into(),
             ));
@@ -273,6 +291,19 @@ mod tests {
             assert!(err.is::<yellowstone_fumarole_client::ConnectError>());
             assert!(rx.try_recv().is_err());
         });
+    }
+
+    /// The check refuses exactly the versions that fumarole-client 0.9 would panic on.
+    #[test]
+    fn version_check_matches_the_client() {
+        use super::client_supports;
+
+        assert!(!client_supports("0.38.9"));
+        assert!(client_supports("0.39.0"));
+        assert!(client_supports("0.40.1"));
+        assert!(!client_supports("1.0.0"), "the client panics on minor 0");
+        assert!(client_supports("1.39.0"));
+        assert!(!client_supports("not a version"));
     }
 
     /// `{config:?}` shows that a token is set, never its value.

@@ -35,11 +35,14 @@ impl<V: std::fmt::Debug + Sync, R: Sync> Handler<V, R> for Logger {
 
 #[rustfmt::skip]
 #[allow(clippy::too_many_lines)]
-fn main() {
+#[tokio::main]
+async fn main() {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
+    // The tonic exporters spawn their connection task when built, so they must be built
+    // inside a Tokio runtime.
     let span_exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
         .build()
@@ -83,7 +86,8 @@ fn main() {
         .account(Pipeline::new(AccountParser, [Logger]))
         .instruction(Pipeline::new(InstructionParser, [Logger]))
         .build::<YellowstoneGrpcSource>(config)
-        .try_run();
+        .try_run_async()
+        .await;
 
     // The batch exporters hold unsent data until they are shut down.
     if let Err(err) = tracer_provider.shutdown() {

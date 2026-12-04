@@ -1,4 +1,4 @@
-use std::{str::FromStr, time::Duration};
+use std::{str::FromStr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -101,34 +101,56 @@ fn passes_filters(filters: &[AccountFilter], data: &[u8], lamports: u64) -> bool
     filters.iter().all(|filter| filter.matches(data, lamports))
 }
 
-/// The update for `account`, or `None` when it fails one of `filters`.
+/// A parser that wants the accounts of a request, with the filters the client checks for it.
+#[derive(Debug, Clone, PartialEq)]
+struct Wanted {
+    filter_id: String,
+    filters: Vec<AccountFilter>,
+}
+
+/// The filter IDs of `wanted`, for error messages.
+fn filter_ids(wanted: &[Wanted]) -> String {
+    wanted
+        .iter()
+        .map(|wanted| wanted.filter_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The update for `account`, named for each parser in `wanted` whose filters it passes, or
+/// `None` when it passes none.
 fn account_update(
-    filter_id: &str,
-    filters: &[AccountFilter],
+    wanted: &[Wanted],
     slot: u64,
     pubkey: &Pubkey,
     account: UiAccount,
 ) -> Result<Option<SubscribeUpdate>, String> {
     let owner = Pubkey::from_str(&account.owner).map_err(|e| {
         format!(
-            "Failed to parse owner {} for source: solana-rpc, filter: {filter_id}: {e}",
-            account.owner
+            "Failed to parse owner {} for source: solana-rpc, filter: {}: {e}",
+            account.owner,
+            filter_ids(wanted)
         )
     })?;
 
     let Some(data) = account.data.decode() else {
         return Err(format!(
-            "Failed to decode account data for {pubkey} from source: solana-rpc, filter: \
-             {filter_id}"
+            "Failed to decode account data for {pubkey} from source: solana-rpc, filter: {}",
+            filter_ids(wanted)
         ));
     };
 
-    if !passes_filters(filters, &data, account.lamports) {
+    let filters: Vec<String> = wanted
+        .iter()
+        .filter(|wanted| passes_filters(&wanted.filters, &data, account.lamports))
+        .map(|wanted| wanted.filter_id.clone())
+        .collect();
+    if filters.is_empty() {
         return Ok(None);
     }
 
     Ok(Some(SubscribeUpdate {
-        filters: vec![filter_id.to_owned()],
+        filters,
         created_at: None,
         update_oneof: Some(UpdateOneof::Account(SubscribeUpdateAccount {
             account: Some(SubscribeUpdateAccountInfo {
@@ -148,16 +170,15 @@ fn account_update(
     }))
 }
 
-/// Sends `accounts` that pass `filters` as updates for `filter_id`.
+/// Sends each of `accounts` once, named for every parser in `wanted` whose filters it passes.
 async fn send_accounts(
     tx: &tokio::sync::mpsc::Sender<Result<SubscribeUpdate, yellowstone_grpc_proto::tonic::Status>>,
-    filter_id: &str,
-    filters: &[AccountFilter],
+    wanted: &[Wanted],
     slot: u64,
     accounts: impl IntoIterator<Item = (Pubkey, UiAccount)>,
 ) -> Result<(), TaskStop> {
     for (pubkey, account) in accounts {
-        let Some(update) = account_update(filter_id, filters, slot, &pubkey, account)? else {
+        let Some(update) = account_update(wanted, slot, &pubkey, account)? else {
             continue;
         };
 
@@ -207,6 +228,42 @@ impl AccountQuery {
     }
 }
 
+/// One `getProgramAccounts` call, shared by every parser that asks for the same owner with the
+/// same server-side filters.
+#[derive(Debug, PartialEq)]
+struct ProgramAccountsRequest {
+    owner: Pubkey,
+    rpc_filters: Vec<RpcFilterType>,
+    wanted: Vec<Wanted>,
+}
+
+/// Groups owner queries into one request per owner and server-side filters. Parsers whose
+/// server-side filters differ keep their own requests: merging them would drop those filters
+/// and could download far more than both requests together.
+fn program_accounts_requests(
+    queries: impl IntoIterator<Item = (Pubkey, Wanted)>,
+) -> Vec<ProgramAccountsRequest> {
+    let mut requests: Vec<ProgramAccountsRequest> = Vec::new();
+
+    for (owner, wanted) in queries {
+        let rpc_filters: Vec<_> = wanted.filters.iter().filter_map(rpc_filter).collect();
+
+        match requests
+            .iter_mut()
+            .find(|request| request.owner == owner && request.rpc_filters == rpc_filters)
+        {
+            Some(request) => request.wanted.push(wanted),
+            None => requests.push(ProgramAccountsRequest {
+                owner,
+                rpc_filters,
+                wanted: vec![wanted],
+            }),
+        }
+    }
+
+    requests
+}
+
 fn sorted_keys<'a>(keys: impl Iterator<Item = &'a shipstern_core::Pubkey>) -> Vec<Pubkey> {
     keys.map(|key| Pubkey::new_from_array(key.0))
         .collect::<std::collections::BTreeSet<_>>()
@@ -240,19 +297,17 @@ impl SourceTrait for SolanaAccountsRpcSource {
             return Err(ShipsternError::Other(ZERO_TIMEOUT.into()));
         }
 
+        let client = Arc::new(RpcClient::new_with_timeout_and_commitment(
+            config.endpoint.clone(),
+            Duration::from_secs(config.timeout),
+            self.get_commitment_config(),
+        ));
         let mut tasks_set = JoinSet::new();
+        let mut owner_queries = Vec::new();
 
         for (filter_id, prefilter) in &filters.parsers_filters {
             let Some(account_prefilter) = &prefilter.account else {
                 continue;
-            };
-
-            let client = || {
-                RpcClient::new_with_timeout_and_commitment(
-                    config.endpoint.clone(),
-                    Duration::from_secs(config.timeout),
-                    self.get_commitment_config(),
-                )
             };
 
             let Some(query) = AccountQuery::new(account_prefilter) else {
@@ -264,81 +319,19 @@ impl SourceTrait for SolanaAccountsRpcSource {
                 continue;
             };
 
+            let wanted = Wanted {
+                filter_id: filter_id.clone(),
+                filters: account_prefilter.filters.clone(),
+            };
+
             match query {
                 AccountQuery::Owners(owners) => {
-                    for program_id in owners {
-                        let tx = tx.clone();
-                        let filter_id = filter_id.clone();
-                        let filters = account_prefilter.filters.clone();
-                        let client = client();
-
-                        tasks_set.spawn(async move {
-                            let rpc_filters: Vec<_> =
-                                filters.iter().filter_map(rpc_filter).collect();
-
-                            // `get_program_ui_accounts_with_config` drops the context slot, so
-                            // this calls `send` to keep it.
-                            let params = serde_json::json!([
-                                program_id.to_string(),
-                                RpcProgramAccountsConfig {
-                                    // With no RPC filter, send null and not an empty
-                                    // list, as `RpcClient::get_program_accounts` does.
-                                    filters: (!rpc_filters.is_empty()).then_some(rpc_filters),
-                                    account_config: account_config(client.commitment()),
-                                    with_context: Some(true),
-                                    sort_results: Some(false),
-                                }
-                            ]);
-                            let response = client
-                                .send::<OptionalContext<Vec<RpcKeyedAccount>>>(
-                                    RpcRequest::GetProgramAccounts,
-                                    params,
-                                )
-                                .await
-                                .map_err(|e| {
-                                    format!(
-                                        "Failed to get program accounts for source: solana-rpc, \
-                                         filter: {filter_id}: {e}"
-                                    )
-                                })?;
-                            let OptionalContext::Context(response) = response else {
-                                return Err(TaskStop::Failed(format!(
-                                    "The RPC server sent no context slot for source: solana-rpc, \
-                                     filter: {filter_id}"
-                                )));
-                            };
-
-                            let accounts = response
-                                .value
-                                .into_iter()
-                                .map(|RpcKeyedAccount { pubkey, account }| {
-                                    let pubkey = Pubkey::from_str(&pubkey).map_err(|e| {
-                                        format!(
-                                            "Failed to parse pubkey {pubkey} for source: \
-                                             solana-rpc, filter: {filter_id}: {e}"
-                                        )
-                                    })?;
-
-                                    Ok((pubkey, account))
-                                })
-                                .collect::<Result<Vec<_>, String>>()?;
-
-                            send_accounts(
-                                &tx,
-                                &filter_id,
-                                &filters,
-                                response.context.slot,
-                                accounts,
-                            )
-                            .await
-                        });
-                    }
+                    owner_queries.extend(owners.into_iter().map(|owner| (owner, wanted.clone())));
                 },
                 AccountQuery::Keys { keys, owners } => {
                     let tx = tx.clone();
-                    let filter_id = filter_id.clone();
-                    let filters = account_prefilter.filters.clone();
-                    let client = client();
+                    let client = Arc::clone(&client);
+                    let wanted = [wanted];
 
                     tasks_set.spawn(async move {
                         for chunk in keys.chunks(MAX_MULTIPLE_ACCOUNTS) {
@@ -351,7 +344,8 @@ impl SourceTrait for SolanaAccountsRpcSource {
                                 .map_err(|e| {
                                     format!(
                                         "Failed to get accounts for source: solana-rpc, filter: \
-                                         {filter_id}: {e}"
+                                         {}: {e}",
+                                        filter_ids(&wanted)
                                     )
                                 })?;
 
@@ -359,9 +353,10 @@ impl SourceTrait for SolanaAccountsRpcSource {
                             if response.value.len() != chunk.len() {
                                 return Err(TaskStop::Failed(format!(
                                     "The RPC server sent {} accounts for {} keys for source: \
-                                     solana-rpc, filter: {filter_id}",
+                                     solana-rpc, filter: {}",
                                     response.value.len(),
-                                    chunk.len()
+                                    chunk.len(),
+                                    filter_ids(&wanted)
                                 )));
                             }
 
@@ -372,14 +367,7 @@ impl SourceTrait for SolanaAccountsRpcSource {
                                 .filter_map(|(key, account)| Some((key, account?)))
                                 .filter(|(_, account)| owner_listed(&owners, &account.owner));
 
-                            send_accounts(
-                                &tx,
-                                &filter_id,
-                                &filters,
-                                response.context.slot,
-                                accounts,
-                            )
-                            .await?;
+                            send_accounts(&tx, &wanted, response.context.slot, accounts).await?;
                         }
 
                         Ok::<(), TaskStop>(())
@@ -388,7 +376,67 @@ impl SourceTrait for SolanaAccountsRpcSource {
             }
         }
 
-        // One task runs per owner (owner-only prefilters) and one per keyed prefilter. The
+        for request in program_accounts_requests(owner_queries) {
+            let tx = tx.clone();
+            let client = Arc::clone(&client);
+
+            tasks_set.spawn(async move {
+                let ProgramAccountsRequest {
+                    owner,
+                    rpc_filters,
+                    wanted,
+                } = request;
+                let filter_ids = filter_ids(&wanted);
+
+                // `get_program_ui_accounts_with_config` drops the context slot, so this calls
+                // `send` to keep it.
+                let params = serde_json::json!([owner.to_string(), RpcProgramAccountsConfig {
+                    // With no RPC filter, send null and not an empty list, as
+                    // `RpcClient::get_program_accounts` does.
+                    filters: (!rpc_filters.is_empty()).then_some(rpc_filters),
+                    account_config: account_config(client.commitment()),
+                    with_context: Some(true),
+                    sort_results: Some(false),
+                }]);
+                let response = client
+                    .send::<OptionalContext<Vec<RpcKeyedAccount>>>(
+                        RpcRequest::GetProgramAccounts,
+                        params,
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Failed to get program accounts for source: solana-rpc, filter: \
+                             {filter_ids}: {e}"
+                        )
+                    })?;
+                let OptionalContext::Context(response) = response else {
+                    return Err(TaskStop::Failed(format!(
+                        "The RPC server sent no context slot for source: solana-rpc, filter: \
+                         {filter_ids}"
+                    )));
+                };
+
+                let accounts = response
+                    .value
+                    .into_iter()
+                    .map(|RpcKeyedAccount { pubkey, account }| {
+                        let pubkey = Pubkey::from_str(&pubkey).map_err(|e| {
+                            format!(
+                                "Failed to parse pubkey {pubkey} for source: solana-rpc, filter: \
+                                 {filter_ids}: {e}"
+                            )
+                        })?;
+
+                        Ok((pubkey, account))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+
+                send_accounts(&tx, &wanted, response.context.slot, accounts).await
+            });
+        }
+
+        // One task runs per program-accounts request and one per keyed prefilter. The
         // runtime treats a source `Err` as fatal, so the first stop wins and aborts the
         // siblings. Updates already sent stay in the buffer.
         let mut stop: Option<TaskStop> = None;
@@ -707,6 +755,89 @@ mod tests {
             panic!("expected a connect error, got {result:?}");
         };
         assert!(err.to_string().contains("boom"), "got {err}");
+    }
+
+    /// Parsers that share an owner and its server-side filters share one request; a different
+    /// owner or different server-side filters get their own. A client-only filter does not split.
+    #[test]
+    fn parsers_that_share_an_owner_share_one_request() {
+        use shipstern_core::{AccountFilter, LamportsCmp};
+
+        use super::{program_accounts_requests, Wanted};
+
+        let wanted = |filter_id: &str, filters: Vec<AccountFilter>| Wanted {
+            filter_id: filter_id.to_string(),
+            filters,
+        };
+        let owner_a = Pubkey::new_from_array(OWNER_A);
+        let owner_b = Pubkey::new_from_array(OWNER_B);
+        let tokens = wanted("tokens", vec![]);
+        let rich_tokens = wanted("rich-tokens", vec![AccountFilter::Lamports(
+            LamportsCmp::Gt(9),
+        )]);
+        let sized = wanted("sized", vec![AccountFilter::DataSize(165)]);
+
+        let requests = program_accounts_requests([
+            (owner_a, tokens.clone()),
+            (owner_a, rich_tokens.clone()),
+            (owner_a, sized.clone()),
+            (owner_b, tokens.clone()),
+        ]);
+
+        let planned: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let ids: Vec<_> = request
+                    .wanted
+                    .iter()
+                    .map(|w| w.filter_id.as_str())
+                    .collect();
+                (request.owner, request.rpc_filters.len(), ids)
+            })
+            .collect();
+        assert_eq!(planned, [
+            (owner_a, 0, vec!["tokens", "rich-tokens"]),
+            (owner_a, 1, vec!["sized"]),
+            (owner_b, 0, vec!["tokens"]),
+        ]);
+    }
+
+    /// Two parsers on one owner make one `getProgramAccounts` call, and the account reaches
+    /// both in one update.
+    #[tokio::test]
+    async fn one_request_serves_every_parser_of_an_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static PROGRAM_ACCOUNTS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn count_program_accounts(body: &str) -> Option<String> {
+            if body.contains("getProgramAccounts") {
+                PROGRAM_ACCOUNTS_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
+
+            Some(program_accounts_reply())
+        }
+
+        let endpoint = serve(count_program_accounts).await;
+        let (tx, mut rx) = mpsc::channel(4);
+
+        let result = source_at(endpoint, 5)
+            .connect(SourceContext::new(filters_for(&[OWNER_A, OWNER_A]), tx))
+            .await;
+
+        assert!(
+            matches!(result, Ok(SourceExitStatus::Completed)),
+            "got {result:?}"
+        );
+        assert_eq!(PROGRAM_ACCOUNTS_CALLS.load(Ordering::SeqCst), 1);
+
+        let mut update = rx
+            .try_recv()
+            .expect("one account update")
+            .expect("no status");
+        update.filters.sort();
+        assert_eq!(update.filters, ["filter-0", "filter-1"]);
+        assert!(rx.try_recv().is_err(), "the account comes once");
     }
 
     fn filters_for_key(key: [u8; 32]) -> Filters {
